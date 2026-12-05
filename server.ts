@@ -3,9 +3,9 @@ import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 import path from "path";
 import dotenv from "dotenv";
-import crypto from "crypto";
 import { evaluateSpoilageRisk } from "./server/spoilage.js";
 import { handleTaskProofUpload } from "./server/proofUpload.js";
+import { handleStaleTaskCleanup, isValidCronAuthorization } from "./server/cleanupStaleTasks.js";
 import { RekognitionClient, CompareFacesCommand } from "@aws-sdk/client-rekognition";
 import vision from "@google-cloud/vision";
 import cors from "cors";
@@ -966,27 +966,11 @@ Return ONLY valid JSON with no markdown or extra text:
   const cleanupStaleHandler = async (req: express.Request, res: express.Response) => {
     // Accept secret via Authorization: Bearer header ONLY.
     // Query parameters are rejected to avoid leaking secrets in access logs.
-    const provided = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-    const expected = process.env.CRON_SECRET;
-    if (!provided || !expected) {
+    if (!isValidCronAuthorization(req.headers.authorization, process.env.CRON_SECRET)) {
       return res.status(403).json({ error: "Forbidden" });
     }
-    const providedBuf = Buffer.from(provided, "utf8");
-    const expectedBuf = Buffer.from(expected, "utf8");
-    if (
-      providedBuf.byteLength !== expectedBuf.byteLength ||
-      !crypto.timingSafeEqual(providedBuf, expectedBuf)
-    ) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
-    try {
-      const { data, error } = await supabaseAdmin.rpc('auto_expire_stale_tasks');
-      if (error) throw error;
-      res.json(data);
-    } catch (err: unknown) {
-      console.error("Stale cleanup error:", err);
-      res.status(500).json({ error: "Internal server error" });
-    }
+    const result = await handleStaleTaskCleanup(supabaseAdmin);
+    return res.status(result.status).json(result.body);
   };
   app.get("/api/tasks/cleanup-stale", cleanupStaleHandler);
   app.post("/api/tasks/cleanup-stale", cleanupStaleHandler);

@@ -33,7 +33,7 @@ Only publishable settings belong in variables beginning with `VITE_`. Set `VITE_
 
 ## Supabase setup
 
-Enable **pg_cron** in the project's database extensions before running migrations. Postgres schedules listing expiry and stale-request cleanup. GitHub Actions calls the stale **task** endpoint.
+Enable **pg_cron** in the project's database extensions before running migrations. Postgres schedules listing expiry, stale-request cleanup, and `auto_expire_stale_tasks` (every minute). GitHub Actions calls the stale **task** endpoint every 10 minutes as an external fallback and manual trigger.
 
 With the Supabase CLI installed and authenticated, run from the repository root:
 
@@ -50,7 +50,7 @@ For an existing project, compare the recorded migrations with the files before p
 
 1. Import the repository into Vercel with the project root as the root directory. The checked-in configuration builds Vite, serves `dist` and routes `/api/*` to Express. Set the environment variables for each intended environment, then build.
 2. Set the Supabase Auth Site URL and permitted redirect URLs for the deployed domain.
-3. Set `APP_URL` and `CRON_SECRET` in GitHub Actions repository secrets. The cleanup workflow requests a run every ten minutes and supports a manual run. Scheduled execution can be delayed.
+3. Set `APP_URL` and `CRON_SECRET` in GitHub Actions repository secrets (and set the same `CRON_SECRET` in your Vercel/server environment variables). The cleanup workflow acts as an external fallback every ten minutes and supports a manual run; database-side `pg_cron` executes `auto_expire_stale_tasks` every minute for reliable sub-minute recovery. Once deployed, trigger the workflow manually in GitHub Actions to verify HTTP 200 and `"success": true`.
 4. Verify that `/api/health` returns HTTP 200, then exercise login, a photo donation, KYC review and a real phone QR scan with test accounts. Health checks confirm the process is running. They do not probe provider credentials.
 
 ```sh
