@@ -70,6 +70,8 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   // Guard against out-of-order fetch responses during rapid user switches/refreshes
   const fetchRevisionRef = useRef(0);
+  // Connected user preference: suppresses disruptive push/toast popups when push is disabled
+  const pushEnabledRef = useRef(true);
 
   // ── Fetch ──────────────────────────────────────────────────────────────────
   const fetchNotifications = useCallback(async () => {
@@ -78,20 +80,33 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
       setNotifications([]);
       setError(null);
       setIsLoading(false);
+      pushEnabledRef.current = true;
       return;
     }
 
     setIsLoading(true);
     setError(null);
     try {
-      const { data, error: fetchErr } = await supabase
-        .from("notifications")
-        .select("id, user_id, type, title, message, link, read, created_at")
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: false })
-        .limit(50);
+      const [{ data, error: fetchErr }, { data: profilePrefs }] = await Promise.all([
+        supabase
+          .from("notifications")
+          .select("id, user_id, type, title, message, link, read, created_at")
+          .eq("user_id", user.id)
+          .order("created_at", { ascending: false })
+          .limit(50),
+        supabase
+          .from("profiles")
+          .select("notification_preferences")
+          .eq("id", user.id)
+          .maybeSingle(),
+      ]);
 
       if (fetchRevisionRef.current !== revision) return;
+
+      const prefObj = profilePrefs?.notification_preferences as { push?: unknown } | null;
+      if (typeof prefObj?.push === "boolean") {
+        pushEnabledRef.current = prefObj.push;
+      }
 
       if (fetchErr) {
         console.error("notifications fetch error:", fetchErr.message);
@@ -148,11 +163,33 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
             const newNotif = payload.new as Notification;
             setNotifications((prev) => [newNotif, ...prev.filter(n => n.id !== newNotif.id)].slice(0, 50));
             const targetRoute = normalizeAppRoute(newNotif.link, ROUTES.NOTIFICATIONS);
-            toast(newNotif.title, {
-              id: newNotif.id,
-              description: newNotif.message,
-              action: { label: "View", onClick: () => navigateRef.current(targetRoute) },
-            });
+            if (pushEnabledRef.current) {
+              toast(newNotif.title, {
+                id: newNotif.id,
+                description: newNotif.message,
+                action: { label: "View", onClick: () => navigateRef.current(targetRoute) },
+              });
+              if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+                try {
+                  new Notification(newNotif.title, { body: newNotif.message });
+                } catch {}
+              }
+            }
+          }
+        )
+        .on(
+          "postgres_changes",
+          {
+            event: "UPDATE",
+            schema: "public",
+            table: "profiles",
+            filter: `id=eq.${user.id}`,
+          },
+          (payload) => {
+            const prefs = (payload.new as { notification_preferences?: { push?: unknown } } | null)?.notification_preferences;
+            if (typeof prefs?.push === "boolean") {
+              pushEnabledRef.current = prefs.push;
+            }
           }
         )
         .on(

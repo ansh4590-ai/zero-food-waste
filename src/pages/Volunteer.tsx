@@ -251,6 +251,7 @@ export default function Volunteer() {
   const [unsafeModal, setUnsafeModal] = useState<{ open: boolean; taskId: string; taskName: string }>({ open: false, taskId: '', taskName: '' });
   const [unsafeReason, setUnsafeReason] = useState("food_expired_in_transit");
   const [unsafeNotes, setUnsafeNotes] = useState("");
+  const [disposalStage, setDisposalStage] = useState<"quarantined" | "disposal_planned" | "disposal_completed">("quarantined");
   const [disposalConfirmed, setDisposalConfirmed] = useState(false);
   const [isReportingUnsafe, setIsReportingUnsafe] = useState(false);
 
@@ -803,9 +804,13 @@ export default function Volunteer() {
   const isFoodExpired = (task: VolunteerTask) =>
     Boolean(task.expiryTime && new Date(task.expiryTime).getTime() <= Date.now());
 
+  const isPickupWindowClosed = (task: VolunteerTask) =>
+    Boolean(task.status === "assigned" && task.pickupWindowEnd && new Date(task.pickupWindowEnd).getTime() <= Date.now());
+
   const openUnsafeModalForTask = (task: VolunteerTask, defaultReason?: string) => {
     setUnsafeReason(defaultReason || (task.status === "picked_up" ? "food_expired_in_transit" : "food_expired_before_pickup"));
     setUnsafeNotes("");
+    setDisposalStage("quarantined");
     setDisposalConfirmed(false);
     setUnsafeModal({ open: true, taskId: task.id, taskName: task.name });
   };
@@ -961,6 +966,7 @@ export default function Volunteer() {
         p_reason: unsafeReason,
         p_notes: unsafeNotes.trim() || null,
         p_disposal_confirmed: true,
+        p_disposal_stage: disposalStage,
       });
 
       if (error) throw error;
@@ -1250,10 +1256,10 @@ export default function Volunteer() {
                                   >
                                     <Navigation className="w-3.5 h-3.5" /> Navigate
                                   </Button>
-                                  {isFoodExpired(task) ? (
+                                  {isFoodExpired(task) || isPickupWindowClosed(task) ? (
                                     <Button
                                       size="sm"
-                                      onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, "food_expired_before_pickup"); }}
+                                      onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, isFoodExpired(task) ? "food_expired_before_pickup" : "pickup_window_closed"); }}
                                       className="h-8 px-4 text-xs font-bold bg-red-500 text-white hover:bg-red-600 w-full"
                                       disabled={isWorking || isOffline}
                                     >
@@ -1806,18 +1812,35 @@ export default function Volunteer() {
               />
             </div>
 
-            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 cursor-pointer text-xs text-amber-200 leading-relaxed">
-              <input
-                type="checkbox"
-                checked={disposalConfirmed}
-                onChange={(e) => setDisposalConfirmed(e.target.checked)}
-                disabled={isReportingUnsafe}
-                className="mt-0.5 rounded border-amber-400"
-              />
-              <span>
-                I confirm this food will <strong>not</strong> be handed off or distributed to any recipient and will be safely disposed of.
-              </span>
-            </label>
+              <div className="space-y-1.5">
+                <label htmlFor="unsafe-disposal-stage" className="text-xs font-semibold text-white/80 block">
+                  Food Handling Stage
+                </label>
+                <select
+                  id="unsafe-disposal-stage"
+                  value={disposalStage}
+                  onChange={(e) => setDisposalStage(e.target.value as "quarantined" | "disposal_planned" | "disposal_completed")}
+                  disabled={isReportingUnsafe}
+                  className="w-full h-10 bg-[#0a0c0c] border border-white/15 rounded-xl px-3 text-sm text-white focus:outline-none focus:border-amber-500/60"
+                >
+                  <option value="quarantined">Quarantined / withheld from distribution</option>
+                  <option value="disposal_planned">Safe disposal planned</option>
+                  <option value="disposal_completed">Safely disposed (self-attested)</option>
+                </select>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 cursor-pointer text-xs text-amber-200 leading-relaxed">
+                <input
+                  type="checkbox"
+                  checked={disposalConfirmed}
+                  onChange={(e) => setDisposalConfirmed(e.target.checked)}
+                  disabled={isReportingUnsafe}
+                  className="mt-0.5 rounded border-amber-400"
+                />
+                <span>
+                  I attest this food will <strong>not</strong> be handed off or distributed to any recipient and is quarantined/handled per food safety rules.
+                </span>
+              </label>
           </div>
 
           <div className="flex gap-3 justify-end">

@@ -23,6 +23,7 @@ export default function Verification() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeletingDocs, setIsDeletingDocs] = useState(false);
+  const [isWithdrawing, setIsWithdrawing] = useState(false);
   const [hasStoredDocs, setHasStoredDocs] = useState(false);
   const [privacyConsent, setPrivacyConsent] = useState(false);
   const [kycResult, setKycResult] = useState<KycResult | null>(null);
@@ -114,6 +115,32 @@ export default function Verification() {
       toast.error((err as Error).message || "Could not delete documents.");
     } finally {
       setIsDeletingDocs(false);
+    }
+  };
+
+  const handleWithdrawPending = async () => {
+    if (isWithdrawing) return;
+    setIsWithdrawing(true);
+    try {
+      const session = (await supabase.auth.getSession()).data.session;
+      if (!session) throw new Error("Please sign in again.");
+      const res = await fetch(`${API_BASE}/kyc/withdraw`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || "Failed to withdraw pending verification.");
+      setStatus("unset");
+      setHasStoredDocs(false);
+      setKycResult(null);
+      setAadhaarFile(null);
+      setSelfieFile(null);
+      setPrivacyConsent(false);
+      toast.success("Pending KYC application withdrawn and documents removed.");
+    } catch (err: unknown) {
+      toast.error((err as Error).message || "Could not withdraw verification request.");
+    } finally {
+      setIsWithdrawing(false);
     }
   };
 
@@ -302,9 +329,21 @@ export default function Verification() {
                 )}
               </div>
             </div>
-            <Button variant="outline" className="w-full sm:w-auto bg-card text-card-foreground border-amber-200 text-amber-800 hover:bg-amber-100" onClick={() => navigate('/dashboard')}>
-              Return to Dashboard
-            </Button>
+            <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isWithdrawing}
+                onClick={handleWithdrawPending}
+                className="w-full sm:w-auto border-amber-300 text-amber-800 hover:bg-amber-100"
+              >
+                {isWithdrawing ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Trash2 className="w-4 h-4 mr-1.5" />}
+                Withdraw &amp; Replace
+              </Button>
+              <Button variant="outline" className="w-full sm:w-auto bg-card text-card-foreground border-amber-200 text-amber-800 hover:bg-amber-100" onClick={() => navigate('/dashboard')}>
+                Return to Dashboard
+              </Button>
+            </div>
           </CardContent>
         </Card>
       )}

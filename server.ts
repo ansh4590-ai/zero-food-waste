@@ -17,6 +17,15 @@ import {
 import { predictRegionalDemand } from "./server/demandPrediction.js";
 import { optimizeDeliveryRoute } from "./server/routeOptimizer.js";
 import { validateSupportReportPayload } from "./server/supportReports.js";
+import {
+  sanitizeClassificationMetrics,
+  signFoodClassificationToken,
+  verifyFoodClassificationToken,
+} from "./server/foodSafetyMetadata.js";
+import { processKycDeletionQueue, removeStoragePathsConfirmed } from "./server/kycRetentionWorker.js";
+import { executeResumableAccountDeletion } from "./server/accountDeletion.js";
+import { issueAuditedKycSignedUrls } from "./server/adminKycSignedUrls.js";
+import { dispatchPendingNotificationDeliveries } from "./server/notificationDispatcher.js";
 import { RekognitionClient, CompareFacesCommand } from "@aws-sdk/client-rekognition";
 import vision from "@google-cloud/vision";
 import cors from "cors";
@@ -278,6 +287,10 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
   // Database-backed quota shared by chat and classification across function instances.
   // Fails closed (HTTP 503) in production whenever quota cannot be verified.
   const aiAccountLimiter = createAiAccountLimiter(supabaseAdmin);
+  const classificationHmacSecret =
+    process.env.AI_CLASSIFICATION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    (process.env.NODE_ENV === "production" ? "" : "dev-classification-hmac-key");
 
   interface AuthenticatedRequest extends express.Request {
     user?: { id: string; email?: string; role?: string };
@@ -462,10 +475,81 @@ Return ONLY valid JSON with no markdown or extra text:
         is_veg: rawResult["veg/nonveg"] === "veg",
       };
 
-      res.json(finalResult);
+      const signedToken = classificationHmacSecret
+        ? signFoodClassificationToken(
+            classificationHmacSecret,
+            sanitizeClassificationMetrics(req.user!.id, finalResult)
+          )
+        : undefined;
+
+      res.json({
+        ...finalResult,
+        ...(signedToken ? { classificationToken: signedToken } : {}),
+      });
     } catch (error: unknown) {
       console.error("[classify] Food classification unavailable.");
       return res.status(503).json({ error: "Food classification unavailable. Enter the details manually or try again." });
+    }
+  });
+
+  // 11b. Persist Verified AI Food Safety Metadata via Service Role (BUG-14 / AUD-03)
+  app.post("/api/listings/:listingId/safety-metadata", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { listingId } = req.params;
+      if (!UUID_REGEX.test(listingId)) {
+        return res.status(400).json({ error: "Invalid listingId format." });
+      }
+      if (!classificationHmacSecret) {
+        return res.status(503).json({ error: "Classification signing secret not configured." });
+      }
+
+      const verified = verifyFoodClassificationToken(
+        classificationHmacSecret,
+        req.body?.classificationToken,
+        req.user!.id
+      );
+      if (verified.valid === false) {
+        return res.status(403).json({ error: verified.error });
+      }
+
+      const { data: listing, error: fetchErr } = await supabaseAdmin
+        .from("food_listings")
+        .select("id, donor_id")
+        .eq("id", listingId)
+        .maybeSingle();
+
+      if (fetchErr || !listing) {
+        return res.status(404).json({ error: "Food listing not found." });
+      }
+      if (listing.donor_id !== req.user!.id) {
+        return res.status(403).json({ error: "Forbidden: listing ownership mismatch." });
+      }
+
+      const meta = verified.payload;
+      const { error: updateErr } = await supabaseAdmin
+        .from("food_listings")
+        .update({
+          estimated_safe_hours: meta.estimated_safe_hours,
+          spoilage_risk: meta.spoilage_risk,
+          ai_confidence_score: meta.ai_confidence_score,
+          priority_score: meta.priority_score,
+          detected_items: meta.detected_items,
+          freshness_score: meta.freshness_score,
+          quality_status: meta.quality_status,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", listingId)
+        .eq("donor_id", req.user!.id);
+
+      if (updateErr) {
+        console.error("[listings/safety-metadata] update failed:", updateErr);
+        return res.status(500).json({ error: "Failed to persist safety metadata." });
+      }
+
+      return res.json({ success: true });
+    } catch (err: unknown) {
+      console.error("[listings/safety-metadata] error:", err);
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
 
@@ -801,7 +885,7 @@ Return ONLY valid JSON with no markdown or extra text:
 
       if (profile.verification_status === "pending") {
         return res.status(409).json({
-          error: "Documents cannot be deleted while verification review is pending.",
+          error: "Pending applications must be withdrawn cleanly before deleting documents.",
         });
       }
 
@@ -810,8 +894,11 @@ Return ONLY valid JSON with no markdown or extra text:
         (p): p is string => typeof p === "string" && p.startsWith(`verification/${userId}/`)
       );
 
-      if (paths.length > 0) {
-        await supabaseAdmin.storage.from("identity_docs").remove(paths);
+      // BUG-02: Confirm Storage deletion succeeded BEFORE clearing database references
+      const rmRes = await removeStoragePathsConfirmed(supabaseAdmin, "identity_docs", paths);
+      if (rmRes.ok === false) {
+        console.error("[kyc/documents DELETE] storage remove failed:", rmRes.error);
+        return res.status(503).json({ error: "Could not remove stored images from storage. Please try again." });
       }
 
       const { error: clearErr } = await supabaseAdmin
@@ -833,70 +920,76 @@ Return ONLY valid JSON with no markdown or extra text:
         reason: "User requested erasure of stored KYC documents",
       });
 
-      return res.json({ success: true, removedCount: paths.length });
+      return res.json({ success: true, removedCount: rmRes.removedCount });
     } catch (err: unknown) {
       console.error("[kyc/documents DELETE] error:", err);
       return res.status(500).json({ error: "Failed to delete stored documents." });
     }
   });
 
-  // 16b. Account Self-Deletion (AUD-10)
-  app.delete("/api/account", requireAuth, async (req: AuthenticatedRequest, res) => {
+  // Controlled withdrawal of a pending KYC submission (BUG-07 / BUG-09)
+  app.post("/api/kyc/withdraw", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.user!.id;
-      const { data: prep, error: prepErr } = await supabaseAdmin.rpc(
-        "prepare_user_account_deletion",
+      const { data: withdrawData, error: withdrawErr } = await supabaseAdmin.rpc(
+        "withdraw_kyc_submission",
         { p_user_id: userId }
       );
 
-      if (prepErr) {
-        console.error("[account DELETE] cleanup RPC failed:", prepErr);
-        return res.status(500).json({ error: "Could not prepare account for deletion." });
+      const withdrawPayload = withdrawData as { success?: boolean; code?: string; error?: string; paths?: string[] } | null;
+      if (withdrawErr || withdrawPayload?.success !== true) {
+        const status = withdrawPayload?.code === "NOT_PENDING" ? 409 : 400;
+        return res.status(status).json({ error: withdrawPayload?.error || "Unable to withdraw pending verification." });
       }
 
-      const prepData = prep as {
-        success?: boolean;
-        code?: string;
-        error?: string;
-        identity_paths?: string[];
-        listing_urls?: string[];
-      } | null;
+      // Immediately drain the queued deletion jobs synchronously via Storage API
+      const workerRes = await processKycDeletionQueue(supabaseAdmin, 10);
+      return res.status(200).json({
+        success: true,
+        queuedPaths: withdrawPayload.paths?.length ?? 0,
+        worker: workerRes.body,
+      });
+    } catch (err: unknown) {
+      console.error("[kyc/withdraw POST] error:", err);
+      return res.status(500).json({ error: "Failed to withdraw pending verification." });
+    }
+  });
 
-      if (prepData?.success !== true) {
-        const status = prepData?.code === "ACTIVE_DELIVERY" ? 409 : 400;
-        return res.status(status).json({
-          error: prepData?.error || "Account cannot be deleted right now.",
-        });
+  // Audited admin signed-URL generation for KYC document review (BUG-08)
+  app.post("/api/admin/kyc/:targetUserId/signed-urls", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.token) {
+        return res.status(401).json({ error: "Unauthorized: bearer token required." });
       }
-
-      // Clean up identity documents from private storage
-      const idPaths = (prepData.identity_paths ?? []).filter(
-        (p): p is string => typeof p === "string" && p.startsWith(`verification/${userId}/`)
+      const userClient = getUserSupabaseClient(req.token);
+      const result = await issueAuditedKycSignedUrls(
+        { userClient, supabaseAdmin },
+        req.user!.id,
+        req.params.targetUserId
       );
-      if (idPaths.length > 0) {
-        await supabaseAdmin.storage.from("identity_docs").remove(idPaths);
-      }
+      return res.status(result.status).json(result.body);
+    } catch (err: unknown) {
+      console.error("[admin/kyc/signed-urls] unexpected error:", err);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
 
-      // Clean up public food listing photos owned by the user
-      const foodPaths = (prepData.listing_urls ?? [])
-        .map((url) => {
-          const marker = "/storage/v1/object/public/food_images/";
-          const idx = typeof url === "string" ? url.indexOf(marker) : -1;
-          return idx >= 0 ? url.slice(idx + marker.length) : null;
-        })
-        .filter((p): p is string => Boolean(p && p.startsWith(`${userId}/`)));
+  // Scheduled/cron endpoint to run durable KYC Storage retention queue (BUG-02)
+  const kycPurgeHandler = async (req: express.Request, res: express.Response) => {
+    if (!isValidCronAuthorization(req.headers.authorization, process.env.CRON_SECRET)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    const result = await processKycDeletionQueue(supabaseAdmin, 25);
+    return res.status(result.status).json(result.body);
+  };
+  app.get("/api/kyc/purge-expired", kycPurgeHandler);
+  app.post("/api/kyc/purge-expired", kycPurgeHandler);
 
-      if (foodPaths.length > 0) {
-        await supabaseAdmin.storage.from("food_images").remove(foodPaths);
-      }
-
-      const { error: deleteErr } = await supabaseAdmin.auth.admin.deleteUser(userId);
-      if (deleteErr) {
-        console.error("[account DELETE] auth deleteUser failed:", deleteErr);
-        return res.status(500).json({ error: "Failed to remove user authentication record." });
-      }
-
-      return res.json({ success: true });
+  // 16b. Resumable, Concurrency-Safe Account Self-Deletion (AUD-10, BUG-03..BUG-06)
+  app.delete("/api/account", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await executeResumableAccountDeletion(supabaseAdmin, req.user!.id);
+      return res.status(result.status).json(result.body);
     } catch (err: unknown) {
       console.error("[account DELETE] unexpected error:", err);
       return res.status(500).json({ error: "Failed to delete account." });
@@ -948,6 +1041,9 @@ Return ONLY valid JSON with no markdown or extra text:
               link: "/admin",
             }))
           );
+          void dispatchPendingNotificationDeliveries(supabaseAdmin, { limit: 10 }).catch((err) => {
+            console.warn("[support/report] notification dispatch failed:", err);
+          });
         }
       }
 
@@ -960,6 +1056,15 @@ Return ONLY valid JSON with no markdown or extra text:
       console.error("[support/report] unexpected error:", err);
       return res.status(500).json({ error: "Unable to submit report right now." });
     }
+  });
+
+  // 16d. Notification Channel Dispatcher (cron-only — Checklist #17)
+  app.post("/api/notifications/dispatch", async (req, res) => {
+    if (!isValidCronAuthorization(req.headers.authorization, process.env.CRON_SECRET)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    const result = await dispatchPendingNotificationDeliveries(supabaseAdmin, { limit: 25 });
+    return res.json({ success: true, ...result });
   });
 
   // 17. Secure Admin Register endpoint (H-04)
@@ -1105,7 +1210,18 @@ Return ONLY valid JSON with no markdown or extra text:
       return res.status(403).json({ error: "Forbidden" });
     }
     const result = await handleStaleTaskCleanup(supabaseAdmin);
-    return res.status(result.status).json(result.body);
+    if (result.status !== 200) {
+      return res.status(result.status).json(result.body);
+    }
+
+    // Drain KYC Storage deletion queue and pending notification deliveries alongside cleanup
+    const kycResult = await processKycDeletionQueue(supabaseAdmin, 25);
+    const notifResult = await dispatchPendingNotificationDeliveries(supabaseAdmin, { limit: 25 });
+    return res.status(200).json({
+      ...result.body,
+      kycRetention: kycResult.body,
+      notifications: notifResult,
+    });
   };
   app.get("/api/tasks/cleanup-stale", cleanupStaleHandler);
   app.post("/api/tasks/cleanup-stale", cleanupStaleHandler);
@@ -1191,6 +1307,7 @@ Return ONLY valid JSON with no markdown or extra text:
         reason: req.body?.reason,
         notes: req.body?.notes,
         disposalConfirmed: req.body?.disposal_confirmed,
+        disposalStage: req.body?.disposal_stage,
       });
       res.status(result.status).json(result.body);
     } catch (err: unknown) {

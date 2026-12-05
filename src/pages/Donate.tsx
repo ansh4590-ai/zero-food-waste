@@ -33,7 +33,7 @@ import {
 import { toast } from "sonner";
 import { useLoadingStore, useAuthStore } from "../store";
 import { supabase, isValidSupabaseId } from "../lib/supabase";
-import { FOOD_CATEGORIES, OSM_TILE_URL, OSM_TILE_ATTRIBUTION } from "../lib/constants";
+import { API_BASE, FOOD_CATEGORIES, OSM_TILE_URL, OSM_TILE_ATTRIBUTION } from "../lib/constants";
 import { compressImage } from "../lib/imageCompression";
 import { MapContainer, TileLayer, Marker, useMap } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
@@ -120,6 +120,7 @@ export default function Donate() {
   const [isCrossValidating, setIsCrossValidating] = useState(false);
   const userInteractedLocationRef = useRef(false);
   const confirmedLocationRef = useRef<{ address: string; lat: number; lng: number } | null>(null);
+  const classificationTokenRef = useRef<string | null>(null);
   const pendingSubmissionRef = useRef<{
     listingId: string;
     draftKey: string;
@@ -216,6 +217,7 @@ export default function Donate() {
       base64String = result.dataUrl;
 
       setClassificationResult(null);
+      classificationTokenRef.current = null;
       setSelectedFile(compressedFile);
       setImagePreview(base64String);
     } catch (compressionErr: unknown) {
@@ -251,6 +253,8 @@ export default function Donate() {
         }
 
         setClassificationResult(data);
+        classificationTokenRef.current =
+          typeof data.classificationToken === "string" ? data.classificationToken : null;
 
         if (data.predicted_category) {
           const valid = FOOD_CATEGORIES.find(
@@ -605,6 +609,8 @@ export default function Donate() {
       const { listingId, fileName, imageUrl } = pending;
       const startD = new Date(reviewData.pickupStart);
       const endD = new Date(reviewData.pickupEnd);
+      // BUG-14 / AUD-03: Submit only donor-owned fields directly; AI safety estimates are
+      // attached server-side via HMAC-verified /api/listings/:id/safety-metadata.
       const insertPayload = {
         id: listingId,
         donor_id: user.id,
@@ -619,20 +625,33 @@ export default function Donate() {
         location_name: reviewData.address,
         pickup_lat: reviewData.mapCenter[0],
         pickup_lng: reviewData.mapCenter[1],
-        status: "active",
-        estimated_safe_hours: classificationResult?.estimated_safe_hours ?? null,
-        spoilage_risk: classificationResult?.spoilage_risk || null,
-        ai_confidence_score: classificationResult?.confidence_score ?? null,
-        priority_score: classificationResult?.priority_score ?? null,
-        detected_items: classificationResult?.detected_items || null,
-        freshness_score: classificationResult?.freshness_score ?? null,
-        quality_status: classificationResult?.quality_status || null,
       };
       pending.payload = insertPayload;
       const hadPriorInFlight = pending.hadInFlightAttempt;
       pending.hadInFlightAttempt = true;
 
       const { error } = await supabase.from("food_listings").insert(insertPayload);
+
+      const syncSignedSafetyMetadata = async (targetListingId: string) => {
+        const token = classificationTokenRef.current;
+        if (!token) return;
+        try {
+          const { data: sessData } = await supabase.auth.getSession();
+          const jwt = sessData.session?.access_token;
+          if (!jwt) return;
+          await fetch(`${API_BASE}/listings/${targetListingId}/safety-metadata`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${jwt}`,
+            },
+            body: JSON.stringify({ classificationToken: token }),
+          });
+          classificationTokenRef.current = null;
+        } catch (metaErr) {
+          console.warn("[Donate] Non-fatal safety metadata attach failed:", metaErr);
+        }
+      };
 
       if (error) {
         if (error.code === "23505") {
@@ -652,6 +671,7 @@ export default function Donate() {
             if (rmErr) console.warn("Failed to remove redundant upload:", rmErr);
           }
 
+          void syncSignedSafetyMetadata(confirmedRow.id || listingId);
           pendingSubmissionRef.current = null;
           setCurrentStep(3);
           window.scrollTo({ top: 0, behavior: "smooth" });
@@ -673,6 +693,7 @@ export default function Donate() {
         throw error;
       }
 
+      void syncSignedSafetyMetadata(listingId);
       pendingSubmissionRef.current = null;
       setCurrentStep(3);
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -688,6 +709,7 @@ export default function Donate() {
     setReviewData(null);
     setImagePreview(null);
     setClassificationResult(null);
+    classificationTokenRef.current = null;
     setFoodType("cooked_meal");
     setTitle("");
     setQuantity("");

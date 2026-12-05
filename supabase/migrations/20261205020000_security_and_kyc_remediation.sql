@@ -377,7 +377,7 @@ SET extracted_data = jsonb_strip_nulls(
     'id_last4', CASE
       WHEN (extracted_data->>'aadhaar') ~ '\d{4}[\s-]?\d{4}[\s-]?\d{4}'
         THEN 'XXXX-XXXX-' || right(regexp_replace(extracted_data->>'aadhaar', '\D', '', 'g'), 4)
-      ELSE extracted_data->'id_last4'
+      ELSE extracted_data->>'id_last4'
     END,
     'has_id_number', COALESCE(
       CASE WHEN jsonb_typeof(extracted_data->'has_id_number') = 'boolean' THEN (extracted_data->>'has_id_number')::boolean ELSE NULL END,

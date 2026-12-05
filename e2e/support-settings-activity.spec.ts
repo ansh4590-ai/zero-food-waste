@@ -217,4 +217,194 @@ test.describe("Support, Settings, and Activity Flows (AUD-09..AUD-15)", () => {
 
     await expect(page).toHaveURL(/\/tasks$/);
   });
+
+  test("BUG-08 / #16: Admin uses audited signed-URL endpoint for KYC and triages Support & Safety tickets", async ({ page }) => {
+    const nowIso = new Date().toISOString();
+    const candidateId = "55555555-5555-4555-8555-555555555555";
+    const ticketId = "66666666-6666-4666-8666-666666666666";
+    const signedUrlRequests: string[] = [];
+    const ticketPatches: Array<{ status?: string }> = [];
+
+    let ticketState = {
+      id: ticketId,
+      user_id: candidateId,
+      name: "Neha Verma",
+      email: "neha@example.com",
+      category: "Safety Incident",
+      severity: "critical",
+      subject: "Suspected spoiled batch reported at dropoff",
+      description: "Temperature indicator exceeded threshold during transit.",
+      status: "open",
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const kycCandidate = {
+      id: candidateId,
+      full_name: "Neha KYC Candidate",
+      role: "volunteer",
+      phone: "+919876543210",
+      created_at: nowIso,
+      verification_status: "pending",
+      verification_rejection_reason: null,
+      documents: {
+        aadhaar: `verification/${candidateId}/aadhaar.jpg`,
+        selfie: `verification/${candidateId}/selfie.jpg`,
+      },
+      is_verified: false,
+      kyc_submitted_at: nowIso,
+      location_lat: null,
+      location_lng: null,
+      kyc_score: 82,
+      face_match_score: 91,
+      kyc_auto_status: "manual_review",
+      document_verified: true,
+      extracted_data: { id_last4: "XXXX-XXXX-4321" },
+    };
+
+    await page.route("**/rest/v1/profiles*", async (route) => {
+      const req = route.request();
+      const accept = req.headers()["accept"] || "";
+      if (req.method() === "HEAD") {
+        await route.fulfill({
+          status: 200,
+          headers: { "content-range": "0-0/1" },
+          body: "",
+        });
+        return;
+      }
+      if (accept.includes("vnd.pgrst.object")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            id: "admin-mock-id",
+            full_name: "Admin Reviewer",
+            role: "admin",
+            verification_status: "approved",
+            is_verified: true,
+            notification_preferences: { email: true, push: true },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { "content-range": "0-0/1" },
+        body: JSON.stringify([kycCandidate]),
+      });
+    });
+
+    await page.route("**/rest/v1/support_tickets*", async (route) => {
+      const method = route.request().method();
+      if (method === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify([ticketState]),
+        });
+        return;
+      }
+      if (method === "PATCH") {
+        const patch = route.request().postDataJSON() as { status?: string };
+        ticketPatches.push(patch);
+        ticketState = {
+          ...ticketState,
+          status: patch.status || ticketState.status,
+          updated_at: new Date().toISOString(),
+        };
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.route("**/api/admin/kyc/*/signed-urls", async (route) => {
+      signedUrlRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          signedUrls: {
+            aadhaar: "https://example.supabase.co/storage/v1/object/sign/identity_docs/aadhaar.jpg?token=mock",
+            selfie: "https://example.supabase.co/storage/v1/object/sign/identity_docs/selfie.jpg?token=mock",
+          },
+          auditLogged: true,
+        }),
+      });
+    });
+
+    await loginAs(page, "admin");
+    await page.goto("/admin");
+
+    await expect(page.getByText("Neha KYC Candidate")).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "Review" }).first().click();
+
+    await expect.poll(() => signedUrlRequests.length).toBe(1);
+    expect(signedUrlRequests[0]).toContain(`/api/admin/kyc/${candidateId}/signed-urls`);
+    await expect(page.getByText(/Review Identity: Neha KYC Candidate/i)).toBeVisible();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+
+    await page.getByRole("button", { name: /Support & Safety/i }).click();
+    await expect(page.getByText("Safety & Support Ticket Queue")).toBeVisible();
+    await expect(page.getByText("Suspected spoiled batch reported at dropoff")).toBeVisible();
+
+    await page.getByRole("button", { name: /Start Review/i }).click();
+    await expect.poll(() => ticketPatches.length).toBe(1);
+    expect(ticketPatches[0]).toMatchObject({ status: "in_review" });
+    await expect(page.getByRole("button", { name: "Resolve", exact: true })).toBeVisible();
+  });
+
+  test("BUG-07: Pending user can Withdraw & Replace KYC submission cleanly", async ({ page }) => {
+    let withdrawCalls = 0;
+    let currentStatus: "pending" | "unset" = "pending";
+
+    await page.route("**/rest/v1/profiles*", async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            verification_status: currentStatus,
+            verification_rejection_reason: null,
+            documents: currentStatus === "pending"
+              ? { aadhaar: "verification/u1/aadhaar.jpg", selfie: "verification/u1/selfie.jpg" }
+              : {},
+            kyc_score: currentStatus === "pending" ? 78 : 0,
+            face_match_score: currentStatus === "pending" ? 89 : null,
+            kyc_auto_status: currentStatus === "pending" ? "manual_review" : "pending",
+            document_verified: currentStatus === "pending",
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.route("**/api/kyc/withdraw", async (route) => {
+      withdrawCalls++;
+      currentStatus = "unset";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          status: "unset",
+          clearedPaths: ["verification/u1/aadhaar.jpg", "verification/u1/selfie.jpg"],
+        }),
+      });
+    });
+
+    await loginAs(page, "donor");
+    await page.goto("/verify");
+
+    const withdrawBtn = page.getByRole("button", { name: /Withdraw & Replace/i });
+    await expect(withdrawBtn).toBeVisible({ timeout: 15_000 });
+    await withdrawBtn.click();
+
+    await expect.poll(() => withdrawCalls).toBe(1);
+    await expect(page.getByRole("button", { name: /Withdraw & Replace/i })).toHaveCount(0);
+    await expect(page.getByText(/Pending KYC application withdrawn/i)).toBeVisible();
+  });
 });

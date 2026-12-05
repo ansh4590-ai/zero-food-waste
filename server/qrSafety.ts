@@ -58,6 +58,13 @@ export function formatVerifyQrResult(data: unknown): {
   };
 }
 
+export type DisposalStage = "quarantined" | "disposal_planned" | "disposal_completed";
+const ALLOWED_DISPOSAL_STAGES = new Set<DisposalStage>([
+  "quarantined",
+  "disposal_planned",
+  "disposal_completed",
+]);
+
 export interface UnsafeHandoffParams {
   client: RpcClient;
   taskId: string;
@@ -65,6 +72,7 @@ export interface UnsafeHandoffParams {
   reason: unknown;
   notes?: unknown;
   disposalConfirmed: unknown;
+  disposalStage?: unknown;
 }
 
 /**
@@ -78,6 +86,7 @@ export async function handleReportUnsafeHandoff({
   reason,
   notes,
   disposalConfirmed,
+  disposalStage,
 }: UnsafeHandoffParams): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!UUID_REGEX.test(taskId)) {
     return { status: 400, body: { success: false, error: "Invalid taskId format" } };
@@ -100,13 +109,33 @@ export async function handleReportUnsafeHandoff({
     };
   }
 
-  const { data, error } = await client.rpc("report_unsafe_food_handoff", {
+  let validatedStage: DisposalStage | undefined;
+  if (disposalStage !== undefined) {
+    const cleanStage = typeof disposalStage === "string" ? disposalStage.trim().toLowerCase() : "";
+    if (!ALLOWED_DISPOSAL_STAGES.has(cleanStage as DisposalStage)) {
+      return {
+        status: 400,
+        body: {
+          success: false,
+          error: "Invalid disposal stage. Use quarantined, disposal_planned, or disposal_completed.",
+        },
+      };
+    }
+    validatedStage = cleanStage as DisposalStage;
+  }
+
+  const rpcArgs: Record<string, unknown> = {
     p_task_id: taskId,
     p_volunteer_id: volunteerId,
     p_reason: reason.trim(),
     p_notes: typeof notes === "string" && notes.trim() ? notes.trim() : null,
     p_disposal_confirmed: true,
-  });
+  };
+  if (validatedStage) {
+    rpcArgs.p_disposal_stage = validatedStage;
+  }
+
+  const { data, error } = await client.rpc("report_unsafe_food_handoff", rpcArgs);
 
   if (error) {
     console.error("report_unsafe_food_handoff RPC error:", error);

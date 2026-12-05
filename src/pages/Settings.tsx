@@ -106,6 +106,9 @@ export default function Settings() {
         .eq("id", user.id);
 
       if (error) throw error;
+      if (key === "push" && updated.push && typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission().catch(() => {});
+      }
       toast.success(
         `${key === "email" ? "Email" : "Push"} notifications ${updated[key] ? "enabled" : "disabled"}.`
       );

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { CalendarDays, ChevronLeft, ChevronRight, X } from 'lucide-react';
 
@@ -30,6 +30,7 @@ export function DateTimePicker({
 }: DateTimePickerProps) {
   const [open, setOpen]     = useState(false);
   const [rect,  setRect]    = useState<DOMRect | null>(null);
+  const [panelHeight, setPanelHeight] = useState(380);
   const triggerRef          = useRef<HTMLButtonElement>(null);
   const panelRef            = useRef<HTMLDivElement>(null);
 
@@ -51,19 +52,34 @@ export function DateTimePicker({
     setOpen(o => !o);
   };
 
-  // Reposition on scroll/resize
+  // Reposition on ancestor/page scroll or resize (ignore internal hour/minute drum scrolls)
   const updateRect = useCallback(() => {
     if (open && triggerRef.current) setRect(triggerRef.current.getBoundingClientRect());
   }, [open]);
 
   useEffect(() => {
-    window.addEventListener('scroll', updateRect, true);
+    const onScroll = (e: Event) => {
+      if (!open) return;
+      if (panelRef.current && e.target instanceof Node && panelRef.current.contains(e.target)) {
+        return;
+      }
+      updateRect();
+    };
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', updateRect);
     return () => {
-      window.removeEventListener('scroll', updateRect, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', updateRect);
     };
-  }, [updateRect]);
+  }, [open, updateRect]);
+
+  useLayoutEffect(() => {
+    if (!open || !panelRef.current) return;
+    const measured = Math.ceil(panelRef.current.getBoundingClientRect().height);
+    if (measured > 0 && Math.abs(measured - panelHeight) > 1) {
+      setPanelHeight(measured);
+    }
+  }, [open, rect, viewYear, viewMonth, selDate, panelHeight]);
 
   // Close on outside click
   useEffect(() => {
@@ -129,17 +145,34 @@ export function DateTimePicker({
   const hours24  = Array.from({ length: 24 }, (_, i) => i);
   const minutes5 = Array.from({ length: 12 }, (_, i) => i * 5);
 
-  /* ── Panel placement — clamped to viewport ── */
+  /* ── Panel placement — clamped horizontally & vertically to any mobile/desktop viewport ── */
   const panelStyle: React.CSSProperties = rect
     ? (() => {
-        const PANEL_W = 460;
         const vw = window.innerWidth;
-        const left = Math.min(rect.left, vw - PANEL_W - 8);
+        const vh = window.innerHeight;
+        const width = Math.min(460, Math.max(280, vw - 16));
+        const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+        const maxH = Math.max(220, vh - 16);
+        const effH = Math.min(panelHeight, maxH);
+
+        let top = rect.bottom + 4;
+        if (top + effH > vh - 8) {
+          const aboveTop = rect.top - 4 - effH;
+          if (aboveTop >= 8) {
+            top = aboveTop;
+          } else {
+            top = Math.max(8, vh - effH - 8);
+          }
+        }
+
         return {
-          position: 'fixed' as const,
-          top: rect.bottom + 4,
-          left: Math.max(8, left),
-          width: PANEL_W,
+          position: 'fixed',
+          top: Math.max(8, top),
+          left,
+          width,
+          maxHeight: maxH,
+          overflowX: 'hidden',
+          overflowY: 'auto',
           zIndex: 9999,
         };
       })()
@@ -151,7 +184,7 @@ export function DateTimePicker({
       ref={panelRef}
       style={panelStyle}
       className="
-        rounded-xl overflow-hidden
+        rounded-xl
         border border-white/10
         shadow-[0_16px_48px_rgba(0,0,0,0.8),0_0_0_1px_rgba(255,255,255,0.04)]
         bg-gradient-to-br from-[#12151e] to-[#0c0f17]
@@ -161,7 +194,7 @@ export function DateTimePicker({
       <div className="flex">
 
         {/* LEFT — Calendar */}
-        <div className="flex-1 min-w-0 p-3">
+        <div className="flex-1 min-w-0 p-2.5 sm:p-3">
           {/* Month nav */}
           <div className="flex items-center justify-between mb-2">
             <button type="button" onClick={prevMonth}
@@ -221,7 +254,7 @@ export function DateTimePicker({
         <div className="w-px bg-white/5 my-3" />
 
         {/* RIGHT — Time drums */}
-        <div className="w-[130px] shrink-0 p-2.5 flex flex-col gap-1.5">
+        <div className="w-[108px] sm:w-[130px] shrink-0 p-2 sm:p-2.5 flex flex-col gap-1.5">
           <div className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider">Time</div>
 
           <div className="flex items-start gap-1.5">

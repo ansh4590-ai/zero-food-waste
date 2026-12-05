@@ -8,6 +8,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { toast } from "sonner";
 import { supabase } from "../lib/supabase";
+import { API_BASE } from "../lib/constants";
 import type {
   KycProfile,
   KycStats,
@@ -182,49 +183,58 @@ export function useKycData(enabled: boolean): UseKycDataReturn {
     return () => { supabase.removeChannel(channel); };
   }, [enabled, fetchUsers, fetchStats]);
 
-  // ─── FETCH SIGNED URLS FOR MODAL ──────────────────────────────────────────
+  // ─── FETCH SIGNED URLS FOR MODAL (Audited Server Endpoint — BUG-08) ──────
   useEffect(() => {
     let isMounted = true;
+    const controller = new AbortController();
+
     const fetchSignedUrls = async () => {
       if (!selectedUser?.documents) {
         if (isMounted) setSignedUrls({});
         return;
       }
       try {
-        const { aadhaar, selfie } = selectedUser.documents;
-        const docsAccessed = [
-          ...(aadhaar ? ["aadhaar"] : []),
-          ...(selfie ? ["selfie"] : []),
-        ];
-        if (docsAccessed.length > 0) {
-          // Record audited admin access before generating signed previews (AUD-07)
-          void supabase.rpc("log_kyc_document_access", {
-            p_target_user_id: selectedUser.id,
-            p_docs_accessed: docsAccessed,
-          });
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+
+        if (!session?.access_token) {
+          throw new Error("Administrator session required.");
         }
-        const urls: SignedUrls = {};
-        
-        if (aadhaar) {
-          const { data, error } = await supabase.storage.from('identity_docs').createSignedUrl(aadhaar, 60 * 5); // 5 mins
-          if (error) throw error;
-          if (data && isMounted) urls.aadhaar = data.signedUrl;
+
+        const res = await fetch(`${API_BASE}/admin/kyc/${selectedUser.id}/signed-urls`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          signal: controller.signal,
+        });
+
+        const body = (await res.json().catch(() => ({}))) as {
+          signedUrls?: SignedUrls;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(body.error || "Failed to generate audited document URLs.");
         }
-        if (selfie) {
-          const { data, error } = await supabase.storage.from('identity_docs').createSignedUrl(selfie, 60 * 5);
-          if (error) throw error;
-          if (data && isMounted) urls.selfie = data.signedUrl;
-        }
-        if (isMounted) setSignedUrls(urls);
-      } catch (e) {
+
+        if (isMounted) setSignedUrls(body.signedUrls || {});
+      } catch (e: unknown) {
+        if ((e as { name?: string })?.name === "AbortError") return;
         if (import.meta.env.DEV) console.error("Signed URL error:", e);
-        if (isMounted) toast.error("Failed to load document previews.");
+        if (isMounted) {
+          setSignedUrls({});
+          toast.error(e instanceof Error ? e.message : "Failed to load document previews.");
+        }
       }
     };
 
-    fetchSignedUrls();
+    void fetchSignedUrls();
     return () => {
       isMounted = false;
+      controller.abort();
       setSignedUrls({});
     };
   }, [selectedUser]);

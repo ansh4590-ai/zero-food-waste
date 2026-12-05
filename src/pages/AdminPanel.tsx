@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 // ─── Custom hooks (all state + fetch + effects live here now) ────────────────
 import { useKycData } from "../hooks/useKycData";
 import { useFleetData } from "../hooks/useFleetData";
+import { useSupportTickets } from "../hooks/useSupportTickets";
 
 // ─── Eagerly loaded components (small, always needed) ────────────────────────
 import AdminHeader from "../components/admin/AdminHeader";
@@ -12,6 +13,7 @@ import KycTrendChart from "../components/admin/KycTrendChart";
 import VerificationQueue from "../components/admin/VerificationQueue";
 import ReviewDialog from "../components/admin/ReviewDialog";
 import FleetStatsCards from "../components/admin/FleetStatsCards";
+import SupportTicketsPanel from "../components/admin/SupportTicketsPanel";
 
 // ─── Lazy-loaded components (heavy: Recharts + Leaflet bundles) ──────────────
 const FleetCharts = lazy(() => import("../components/admin/FleetCharts"));
@@ -29,11 +31,12 @@ function FleetLoadingFallback() {
 
 // ─── MAIN COMPONENT ──────────────────────────────────────────────────────────
 export default function AdminPanel() {
-  const [activeTab, setActiveTab] = useState<'verification' | 'fleet'>('verification');
+  const [activeTab, setActiveTab] = useState<'verification' | 'fleet' | 'support'>('verification');
 
   // ─── Data hooks (activated by tab) ──────────────────────────────────────────
   const kyc = useKycData(activeTab === 'verification');
   const fleet = useFleetData(activeTab === 'fleet');
+  const support = useSupportTickets(activeTab === 'support');
 
   // ─── RENDER ───────────────────────────────────────────────────────────────
   return (
@@ -72,6 +75,20 @@ export default function AdminPanel() {
             </Suspense>
           </div>
         </div>
+      )}
+
+      {/* ════════════════════════════════════════════════════════════════════ */}
+      {/*  TAB: SUPPORT & SAFETY TICKETS                                      */}
+      {/* ════════════════════════════════════════════════════════════════════ */}
+      {activeTab === 'support' && (
+        <SupportTicketsPanel
+          tickets={support.tickets}
+          isLoading={support.isLoading}
+          updatingId={support.updatingId}
+          error={support.error}
+          onRefresh={support.refreshTickets}
+          onUpdateStatus={support.updateTicketStatus}
+        />
       )}
 
       {/* ════════════════════════════════════════════════════════════════════ */}
