@@ -50,7 +50,7 @@ const VerificationQueueRow: React.FC<VerificationQueueRowProps> = React.memo(
         <td className="px-4 py-3 whitespace-nowrap">
           <div className="text-xs text-foreground flex flex-col">
             <span>{user.extracted_data?.name || "—"}</span>
-            <span className="text-muted-foreground text-[10px]">{user.extracted_data?.aadhaar || "—"}</span>
+            <span className="text-muted-foreground text-[10px]">{user.extracted_data?.id_last4 || user.extracted_data?.aadhaar || "—"}</span>
           </div>
         </td>
 

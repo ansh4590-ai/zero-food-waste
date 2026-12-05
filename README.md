@@ -44,7 +44,7 @@ supabase db push --dry-run
 supabase db push
 ```
 
-For an existing project, compare the recorded migrations with the files before pushing. If migrations were run manually, reconcile their recorded versions first. The deployment prerequisites migration adds the shared AI quota and creates the public listing-photo bucket for new installations. If `food_images` already exists, confirm it is intended for public listing photos and check its upload policies. Identity documents and task proofs belong in their separate private buckets.
+For an existing project, compare the recorded migrations with the files before pushing. If migrations were run manually, reconcile their recorded versions first. The deployment prerequisites migration adds the shared AI quota and creates the public listing-photo bucket for new installations. If `food_images` already exists, confirm it is intended for public listing photos and check its upload policies. Identity documents and task proofs belong in their separate private buckets (`identity_docs` with a 5 MiB limit and `image/jpeg`, `image/png`, `image/webp` allowlist; `task_proofs` with a 3 MiB limit). Before opening KYC to real users, verify the `identity_docs` bucket restrictions in the Supabase dashboard, define privacy retention/deletion compliance for Indian identity data, or restrict demo deployments to synthetic sample ID documents.
 
 ## Deployment and verification
 

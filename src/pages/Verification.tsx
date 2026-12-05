@@ -3,13 +3,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
-import { ShieldCheck, Upload, AlertCircle, Clock, CheckCircle2, Brain, Loader2 } from "lucide-react";
+import { ShieldCheck, Upload, AlertCircle, Clock, CheckCircle2, Brain, Loader2, Trash2, Lock } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { supabase, isValidSupabaseId } from "../lib/supabase";
 import { useAuthStore } from "../store";
 import { API_BASE } from "../lib/constants";
 import type { KycResult } from "../lib/kycEngine";
+
+const ALLOWED_KYC_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const MAX_KYC_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 export default function Verification() {
   const { user } = useAuthStore();
@@ -19,12 +22,14 @@ export default function Verification() {
   const [rejectionReason, setRejectionReason] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isDeletingDocs, setIsDeletingDocs] = useState(false);
+  const [hasStoredDocs, setHasStoredDocs] = useState(false);
+  const [privacyConsent, setPrivacyConsent] = useState(false);
   const [kycResult, setKycResult] = useState<KycResult | null>(null);
   const [processingStage, setProcessingStage] = useState<string>("");
 
-  // Form references
+  // Form references (minimized to required ID photo + live selfie)
   const [aadhaarFile, setAadhaarFile] = useState<File | null>(null);
-  const [panFile, setPanFile] = useState<File | null>(null);
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
 
   useEffect(() => {
@@ -34,7 +39,7 @@ export default function Verification() {
       try {
         const { data, error } = await supabase
           .from("profiles")
-          .select("verification_status, verification_rejection_reason, kyc_score, face_match_score, kyc_auto_status")
+          .select("verification_status, verification_rejection_reason, kyc_score, face_match_score, kyc_auto_status, documents")
           .eq("id", user.id)
           .single();
           
@@ -42,6 +47,8 @@ export default function Verification() {
         
         setStatus(data.verification_status || "unset");
         setRejectionReason(data.verification_rejection_reason);
+        const docsObj = (data.documents || {}) as Record<string, unknown>;
+        setHasStoredDocs(Boolean(docsObj.aadhaar || docsObj.selfie || docsObj.pan));
         if (data.kyc_score != null || data.face_match_score != null || data.kyc_auto_status) {
           setKycResult({
             kyc_score: data.kyc_score ?? null,
@@ -60,34 +67,53 @@ export default function Verification() {
   }, [user]);
 
   const uploadDocument = async (file: File | null, type: string) => {
+    if (!file) return null;
+    if (!user || !isValidSupabaseId(user.id)) throw new Error("User strictly required for upload");
+
+    if (file.size === 0 || file.size > MAX_KYC_BYTES) {
+      throw new Error(`File size must be under 5 MiB for ${type}`);
+    }
+    if (!ALLOWED_KYC_MIME_TYPES.includes(file.type)) {
+      throw new Error(`Only JPEG, PNG, or WebP images are accepted for ${type}`);
+    }
+
+    const extMap: Record<string, string> = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+    };
+    const fileExt = extMap[file.type] || "jpg";
+    const filePath = `verification/${user.id}/${type}_${Date.now()}.${fileExt}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from("identity_docs")
+      .upload(filePath, file, { contentType: file.type });
+
+    if (uploadError) {
+      throw new Error(uploadError.message);
+    }
+
+    return filePath;
+  };
+
+  const handleDeleteStoredDocs = async () => {
+    if (isDeletingDocs) return;
+    setIsDeletingDocs(true);
     try {
-      if (!file) return null;
-      if (!user || !isValidSupabaseId(user.id)) throw new Error("User strictly required for upload");
-
-      if (file.size > 5 * 1024 * 1024) {
-        throw new Error(`File too large (max 5MB) for ${type}`);
-      }
-      if (!file.type.includes("image")) {
-        throw new Error(`Only images allowed for ${type}`);
-      }
-
-      const fileExt = file.name.split(".").pop();
-      const filePath = `verification/${user.id}/${type}_${Date.now()}.${fileExt}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from("identity_docs")
-        .upload(filePath, file);
-
-      if (uploadError) {
-        throw new Error(uploadError.message);
-      }
-
-      // ✅ Return the storage path (not the public URL) so that
-      // AdminPanel can call getPublicUrl(path) with proper auth context.
-      return filePath;
-
+      const session = (await supabase.auth.getSession()).data.session;
+      if (!session) throw new Error("Please sign in again.");
+      const res = await fetch(`${API_BASE}/kyc/documents`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || "Failed to remove stored documents.");
+      setHasStoredDocs(false);
+      toast.success("Stored ID images and extracted metadata have been permanently erased.");
     } catch (err: unknown) {
-      throw err;
+      toast.error((err as Error).message || "Could not delete documents.");
+    } finally {
+      setIsDeletingDocs(false);
     }
   };
 
@@ -97,26 +123,28 @@ export default function Verification() {
     if (isSubmitting) return;
     
     if (!aadhaarFile || !selfieFile) {
-      toast.error("Aadhaar and Selfie are mandatory for verification.");
+      toast.error("Identity photo and live selfie are mandatory for verification.");
+      return;
+    }
+    if (!privacyConsent) {
+      toast.error("Please review and confirm the data handling notice before submitting.");
       return;
     }
 
     setIsSubmitting(true);
     try {
       // ── Stage 1: Upload Documents ─────────────────────────────────────────
-      setProcessingStage("Encrypting & uploading documents...");
+      setProcessingStage("Uploading to encrypted private storage...");
       const aadhaarPath = await uploadDocument(aadhaarFile, 'aadhaar');
-      const panPath = panFile ? await uploadDocument(panFile, 'pan') : null;
       const selfiePath = await uploadDocument(selfieFile, 'selfie');
 
       // ── Stage 2: Save metadata to profile ─────────────────────────────────
-      setProcessingStage("Saving verification profile...");
+      setProcessingStage("Saving verification submission...");
       const { error } = await supabase
         .from("profiles")
         .update({
           documents: {
             aadhaar: aadhaarPath,
-            pan: panPath || null,
             selfie: selfiePath,
           },
           verification_status: "pending",
@@ -126,8 +154,8 @@ export default function Verification() {
 
       if (error) throw error;
 
-      // ── Stage 3: Server-side AI Verification ──────────────────────────────
-      setProcessingStage("Running secure verification engine...");
+      // ── Stage 3: Server-side Verification Engine ──────────────────────────
+      setProcessingStage("Running secure verification checks...");
       const session = (await supabase.auth.getSession()).data.session;
       if (session) {
         try {
@@ -149,15 +177,18 @@ export default function Verification() {
                 kyc_score: data.kyc_score ?? null,
                 face_match_score: data.face_match_score ?? null,
                 auto_status: data.auto_status ?? "manual_review",
-                extracted_data: data.extracted_data,
               });
             }
+          } else {
+            const errBody = await res.json().catch(() => null);
+            if (errBody?.error) toast.warning(errBody.error);
           }
         } catch (verifyErr) {
           console.warn("KYC server processing queued:", verifyErr);
         }
       }
 
+      setHasStoredDocs(true);
       // KYC approval is handled server-side/admin only. Always show pending status.
       setStatus("pending");
       toast.success("Documents submitted securely! Our team will review your profile.", {
@@ -218,9 +249,23 @@ export default function Verification() {
                 )}
               </div>
             </div>
-            <Button variant="outline" className="w-full sm:w-auto bg-card text-card-foreground border-emerald-200 text-emerald-800 hover:bg-emerald-100" onClick={() => navigate('/dashboard')}>
-              Go to Dashboard
-            </Button>
+            <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+              {hasStoredDocs && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={isDeletingDocs}
+                  onClick={handleDeleteStoredDocs}
+                  className="border-emerald-300 text-emerald-800 hover:bg-emerald-100"
+                >
+                  {isDeletingDocs ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Trash2 className="w-4 h-4 mr-1.5" />}
+                  Erase Stored ID Photos
+                </Button>
+              )}
+              <Button variant="outline" className="w-full sm:w-auto bg-card text-card-foreground border-emerald-200 text-emerald-800 hover:bg-emerald-100" onClick={() => navigate('/dashboard')}>
+                Go to Dashboard
+              </Button>
+            </div>
           </CardContent>
         </Card>
       )}
@@ -283,9 +328,32 @@ export default function Verification() {
                   </span>
                 </div>
               )}
-              <Button onClick={() => setStatus('unset')} variant="destructive" className="shadow-sm font-medium">
-                Re-upload Documents
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  onClick={() => {
+                    setPrivacyConsent(false);
+                    setAadhaarFile(null);
+                    setSelfieFile(null);
+                    setStatus('unset');
+                  }}
+                  variant="destructive"
+                  className="shadow-sm font-medium"
+                >
+                  Re-upload Documents
+                </Button>
+                {hasStoredDocs && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={isDeletingDocs}
+                    onClick={handleDeleteStoredDocs}
+                    className="border-red-300 text-red-700 hover:bg-red-100"
+                  >
+                    {isDeletingDocs ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Trash2 className="w-4 h-4 mr-1.5" />}
+                    Erase Stored ID Photos
+                  </Button>
+                )}
+              </div>
             </div>
           </CardContent>
         </Card>
@@ -303,14 +371,14 @@ export default function Verification() {
               <CardDescription>All uploads are encrypted. Our AI engine scores your documents in real-time for faster verification.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-8 p-6 sm:p-8">
-              {/* Aadhaar */}
+              {/* Identity ID Photo (minimized: no PAN or redundant docs collected) */}
               <div className="space-y-3">
-                <Label className="text-base font-semibold text-foreground">1. Aadhaar Card (Front)<span className="text-red-500">*</span></Label>
-                <p className="text-sm text-gray-500 -mt-1">Clear photo of your government-issued ID.</p>
+                <Label className="text-base font-semibold text-foreground">1. Identity Document (Front)<span className="text-red-500">*</span></Label>
+                <p className="text-sm text-gray-500 -mt-1">JPEG, PNG, or WebP photo (max 5 MiB). Full 12-digit ID numbers are never retained — only the masked last 4 digits are kept.</p>
                 <div className="relative group">
                   <Input 
                     type="file" 
-                    accept="image/*" 
+                    accept="image/jpeg,image/png,image/webp" 
                     onChange={(e) => setAadhaarFile(e.target.files?.[0] || null)}
                     className="h-16 pt-5 cursor-pointer file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
                     required
@@ -318,33 +386,47 @@ export default function Verification() {
                 </div>
               </div>
 
-              {/* PAN */}
-              <div className="space-y-3">
-                <Label className="text-base font-semibold text-foreground">2. PAN Card (Optional — <span className="text-violet-600">+5 AI score bonus</span>)</Label>
-                <p className="text-sm text-gray-500 -mt-1">Helps speed up verification and boosts your confidence score.</p>
-                <div className="relative group">
-                  <Input 
-                    type="file" 
-                    accept="image/*" 
-                    onChange={(e) => setPanFile(e.target.files?.[0] || null)}
-                    className="h-16 pt-5 cursor-pointer file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-gray-50 file:text-gray-700 hover:file:bg-gray-100"
-                  />
-                </div>
-              </div>
-
               {/* Selfie */}
               <div className="space-y-3 pt-2">
-                <Label className="text-base font-semibold text-foreground">3. Recent Selfie<span className="text-red-500">*</span></Label>
-                <p className="text-sm text-gray-500 -mt-1">For AI face match with your Aadhaar photo. Please ensure good lighting.</p>
+                <Label className="text-base font-semibold text-foreground">2. Recent Selfie<span className="text-red-500">*</span></Label>
+                <p className="text-sm text-gray-500 -mt-1">JPEG, PNG, or WebP photo (max 5 MiB) for face comparison against your ID photo.</p>
                 <div className="relative group">
                   <Input 
                     type="file" 
-                    accept="image/*" capture="user"
+                    accept="image/jpeg,image/png,image/webp" capture="user"
                     onChange={(e) => setSelfieFile(e.target.files?.[0] || null)}
                     className="h-16 pt-5 cursor-pointer file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
                     required
                   />
                 </div>
+              </div>
+
+              {/* Data Minimization, Retention & Synthetic-ID Disclosure */}
+              <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 rounded-xl p-4 space-y-2.5">
+                <div className="flex items-start gap-3">
+                  <Lock className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
+                    <p className="font-semibold">Privacy, Retention & Demo Environment Notice</p>
+                    <p>
+                      Only masked ID identifiers (last 4 digits) are stored for human review; admin access is audited, and raw uploaded files are automatically purged after review retention (24h post-approval / 7d post-rejection), or you may erase them anytime after review.
+                    </p>
+                    <p className="font-medium">
+                      For demo or portfolio deployments, use synthetic or masked sample ID images rather than real government Aadhaar cards.
+                    </p>
+                  </div>
+                </div>
+                <label className="flex items-start gap-2.5 pt-1 text-xs text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={privacyConsent}
+                    onChange={(e) => setPrivacyConsent(e.target.checked)}
+                    className="mt-0.5 rounded border-border"
+                    required
+                  />
+                  <span>
+                    I understand the data retention policy and confirm these documents are authorized or synthetic test media.
+                  </span>
+                </label>
               </div>
 
               {/* AI Engine Info */}

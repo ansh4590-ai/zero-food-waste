@@ -14,6 +14,7 @@ export interface RpcClient {
 export function formatVerifyQrResult(data: unknown): {
   status: number;
   verified: boolean;
+  retryAfter?: string;
   body: Record<string, unknown>;
 } {
   const payload =
@@ -32,9 +33,16 @@ export function formatVerifyQrResult(data: unknown): {
     };
   }
 
+  const isRateLimited = payload?.code === "RATE_LIMITED";
+  const retrySeconds =
+    typeof payload?.retry_after === "number" && Number.isFinite(payload.retry_after)
+      ? String(Math.max(1, Math.ceil(payload.retry_after)))
+      : undefined;
+
   return {
-    status: 400,
+    status: isRateLimited ? 429 : 400,
     verified: false,
+    ...(isRateLimited ? { retryAfter: retrySeconds || "60" } : {}),
     body: {
       success: false,
       error:

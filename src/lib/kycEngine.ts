@@ -11,8 +11,10 @@ export interface KycResult {
   face_match_score: number | null;
   auto_status: 'approved' | 'rejected' | 'manual_review' | 'pending';
   extracted_data?: {
+    id_last4?: string | null;
     aadhaar?: string | null;
     name?: string | null;
+    has_id_number?: boolean;
   };
 }
 

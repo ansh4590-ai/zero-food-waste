@@ -14,10 +14,12 @@ export interface ProfileDocuments {
   pan?: string | null;
 }
 
-/** OCR-extracted data stored in profiles.extracted_data JSONB column. */
+/** OCR-extracted data stored in profiles.extracted_data JSONB column (full ID numbers redacted). */
 export interface ExtractedData {
   name?: string | null;
+  id_last4?: string | null;
   aadhaar?: string | null;
+  has_id_number?: boolean;
 }
 
 /**

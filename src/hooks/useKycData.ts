@@ -192,6 +192,17 @@ export function useKycData(enabled: boolean): UseKycDataReturn {
       }
       try {
         const { aadhaar, selfie } = selectedUser.documents;
+        const docsAccessed = [
+          ...(aadhaar ? ["aadhaar"] : []),
+          ...(selfie ? ["selfie"] : []),
+        ];
+        if (docsAccessed.length > 0) {
+          // Record audited admin access before generating signed previews (AUD-07)
+          void supabase.rpc("log_kyc_document_access", {
+            p_target_user_id: selectedUser.id,
+            p_docs_accessed: docsAccessed,
+          });
+        }
         const urls: SignedUrls = {};
         
         if (aadhaar) {

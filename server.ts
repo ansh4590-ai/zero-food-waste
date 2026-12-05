@@ -7,6 +7,13 @@ import { evaluateSpoilageRisk } from "./server/spoilage.js";
 import { handleTaskProofUpload } from "./server/proofUpload.js";
 import { handleStaleTaskCleanup, isValidCronAuthorization } from "./server/cleanupStaleTasks.js";
 import { formatVerifyQrResult, handleReportUnsafeHandoff } from "./server/qrSafety.js";
+import { createAiAccountLimiter } from "./server/aiQuotaLimiter.js";
+import {
+  MAX_KYC_FILE_BYTES,
+  inspectImageBuffer,
+  readBoundedBlob,
+  redactExtractedIdentity,
+} from "./server/kycValidation.js";
 import { RekognitionClient, CompareFacesCommand } from "@aws-sdk/client-rekognition";
 import vision from "@google-cloud/vision";
 import cors from "cors";
@@ -89,45 +96,6 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
     legacyHeaders: false,
     message: { error: 'Too many AI requests. Please wait 60 seconds.' },
   });
-
-  // Database-backed quota shared by chat and classification across function instances.
-  const aiAccountLimiter = async (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
-    try {
-      const { data, error } = await supabaseAdmin.rpc("consume_ai_quota", { p_user_id: req.user!.id });
-      if (error) {
-        const msg = String(error.message || "");
-        const isMissingRpc =
-          error.code === "PGRST202" ||
-          error.code === "42883" ||
-          msg.includes("consume_ai_quota") ||
-          msg.toLowerCase().includes("does not exist") ||
-          msg.toLowerCase().includes("function") ||
-          msg.toLowerCase().includes("rpc");
-        if (isMissingRpc) {
-          console.warn("[aiAccountLimiter] RPC missing, bypassing quota check:", error.code || msg);
-          return next();
-        }
-        // In non-production, never block the request on quota errors — degrade gracefully
-        if (process.env.NODE_ENV !== "production") {
-          console.warn("[aiAccountLimiter] Non-prod quota error, allowing request:", error.code || msg);
-          return next();
-        }
-        throw error;
-      }
-      if (data !== true) {
-        res.setHeader("Retry-After", "60");
-        return res.status(429).json({ error: "AI request limit reached. Try again in a minute." });
-      }
-      next();
-    } catch (err) {
-      console.error("[aiAccountLimiter] Unexpected error:", err);
-      // In non-production, fall through rather than blocking AI features
-      if (process.env.NODE_ENV !== "production") {
-        return next();
-      }
-      return res.status(503).json({ error: "AI service temporarily unavailable." });
-    }
-  };
 
   const kycLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -295,6 +263,10 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
       }
     }
   );
+
+  // Database-backed quota shared by chat and classification across function instances.
+  // Fails closed (HTTP 503) in production whenever quota cannot be verified.
+  const aiAccountLimiter = createAiAccountLimiter(supabaseAdmin);
 
   interface AuthenticatedRequest extends express.Request {
     user?: { id: string; email?: string; role?: string };
@@ -656,26 +628,12 @@ Return ONLY valid JSON with no markdown or extra text:
     }
   };
 
-  const parseAadhaar = (text: string) => {
-    const aadhaarNumber = text.match(/\d{4}\s?\d{4}\s?\d{4}/);
-    const nameMatch = text.match(/(?:Name|नाम)[:\s]*([A-Z][A-Za-z\s]+)/i) || text.match(/^([A-Z][A-Z\s]{3,30})$/m);
-    
-    const extractedAadhaar = aadhaarNumber?.[0]?.replace(/\s/g, " ") || null;
-    const extractedName = nameMatch?.[1]?.trim() || null;
-
-    
-    return {
-      aadhaar: extractedAadhaar,
-      name: extractedName,
-    };
-  };
-
   const runRealKyc = async (aadhaarBuffer: Buffer, selfieBuffer: Buffer) => {
     if (aadhaarBuffer.length === 0 || selfieBuffer.length === 0 || aadhaarBuffer.equals(selfieBuffer)) {
       return {
         kyc_score: null,
         face_match_score: null,
-        extracted_data: { aadhaar: null, name: null },
+        extracted_data: { name: null, id_last4: null, has_id_number: false },
         auto_status: "manual_review",
         note: "Separate, readable identity and selfie photos are required.",
       };
@@ -684,7 +642,7 @@ Return ONLY valid JSON with no markdown or extra text:
     // 1. AWS Credentials Missing -> Manual Review (no fake 0 score)
     if (!AWS_CONFIGURED) {
       const ocrResult = await extractText(aadhaarBuffer);
-      const parsed = parseAadhaar(ocrResult.text);
+      const parsed = redactExtractedIdentity(ocrResult.text);
       return {
         kyc_score: null,
         face_match_score: null,
@@ -700,7 +658,7 @@ Return ONLY valid JSON with no markdown or extra text:
       extractText(aadhaarBuffer),
     ]);
 
-    const parsed = parseAadhaar(ocrResult.text);
+    const parsed = redactExtractedIdentity(ocrResult.text);
 
     // 3. Provider Failures -> Manual Review (never falsely reject due to API timeout/errors)
     if (faceResult.error || ocrResult.error) {
@@ -729,7 +687,7 @@ Return ONLY valid JSON with no markdown or extra text:
 
     // 5. Both providers succeeded cleanly: compute verification score
     let kycScore = 0;
-    if (parsed.aadhaar) kycScore += 40;
+    if (parsed.has_id_number) kycScore += 40;
     if (parsed.name) kycScore += 20;
     if (faceScore > 70) kycScore += 40;
     else if (faceScore > 50) kycScore += 20;
@@ -767,36 +725,74 @@ Return ONLY valid JSON with no markdown or extra text:
         return res.status(403).json({ error: "Unauthorized access to document paths" });
       }
 
-      // Download from supabase identity_docs storage bucket
-      const downloadDocument = async (path: string): Promise<Buffer | null> => {
-        try {
-          const { data, error } = await supabaseAdmin.storage.from("identity_docs").download(path);
-          if (error || !data) {
-            console.warn(`Failed to download ${path}:`, error?.message);
-            return null;
-          }
-          const arrayBuffer = await data.arrayBuffer();
-          return Buffer.from(arrayBuffer);
-        } catch (err) {
-          console.error(`Download exception for ${path}:`, err);
-          return null;
-        }
-      };
+      // 1. Validate that the pending submission matches the DB BEFORE downloading
+      //    files or invoking expensive Vision / Rekognition APIs (AUD-08).
+      const { data: pendingProfile, error: pendingErr } = await supabaseAdmin
+        .from("profiles")
+        .select("id")
+        .eq("id", userId)
+        .eq("verification_status", "pending")
+        .eq("documents->>aadhaar", aadhaar_path)
+        .eq("documents->>selfie", selfie_path)
+        .maybeSingle();
 
-      const aadhaarBuffer = await downloadDocument(aadhaar_path);
-      const selfieBuffer = await downloadDocument(selfie_path);
-
-      if (!aadhaarBuffer || aadhaarBuffer.length === 0 || !selfieBuffer || selfieBuffer.length === 0) {
-        return res.status(400).json({
-          error: "Could not retrieve uploaded identity documents. Please try uploading again."
+      if (pendingErr) {
+        console.error("[kyc-verify] Pending submission lookup failed:", pendingErr);
+        return res.status(500).json({ error: "Failed to verify submission state." });
+      }
+      if (!pendingProfile) {
+        return res.status(409).json({
+          error: "Pending submission does not match uploaded document paths or was already reviewed.",
         });
       }
 
-      const result = await runRealKyc(aadhaarBuffer, selfieBuffer);
+      // 2. Download bounded blobs from private `identity_docs` bucket
+      const downloadValidatedDocument = async (
+        docPath: string,
+        label: string
+      ): Promise<{ buffer: Buffer | null; error?: string }> => {
+        try {
+          const { data, error } = await supabaseAdmin.storage.from("identity_docs").download(docPath);
+          if (error || !data) {
+            console.warn(`Failed to download ${docPath}:`, error?.message);
+            return { buffer: null, error: `Could not retrieve uploaded ${label}.` };
+          }
+          const bounded = await readBoundedBlob(data, MAX_KYC_FILE_BYTES);
+          if (!bounded.buffer) {
+            return { buffer: null, error: bounded.error || `${label} exceeds size limit.` };
+          }
+          const inspected = inspectImageBuffer(bounded.buffer);
+          if (!inspected.valid) {
+            return { buffer: null, error: `${label}: ${inspected.error}` };
+          }
+          return { buffer: bounded.buffer };
+        } catch (err) {
+          console.error(`Download exception for ${docPath}:`, err);
+          return { buffer: null, error: `Could not retrieve uploaded ${label}.` };
+        }
+      };
 
-      // Securely persist verified/reviewed score to DB using service-role credentials.
-      // If DB write fails, return a controlled error — never return success: true without
-      // confirmed persistence to prevent scores being lost silently.
+      const [aadhaarDownload, selfieDownload] = await Promise.all([
+        downloadValidatedDocument(aadhaar_path, "identity document"),
+        downloadValidatedDocument(selfie_path, "selfie photo"),
+      ]);
+
+      if (!aadhaarDownload.buffer) {
+        return res.status(400).json({ error: aadhaarDownload.error });
+      }
+      if (!selfieDownload.buffer) {
+        return res.status(400).json({ error: selfieDownload.error });
+      }
+
+      if (aadhaarDownload.buffer.equals(selfieDownload.buffer)) {
+        return res.status(400).json({
+          error: "Identity document and selfie must be two separate photographs.",
+        });
+      }
+
+      const result = await runRealKyc(aadhaarDownload.buffer, selfieDownload.buffer);
+
+      // Securely persist verified/reviewed score and masked metadata via service-role.
       const { data: saved, error: dbError } = await supabaseAdmin
         .from("profiles")
         .update({
@@ -821,10 +817,73 @@ Return ONLY valid JSON with no markdown or extra text:
       }
 
       if (!saved) return res.status(409).json({ error: "This submission has changed or was already reviewed." });
-      res.json({ success: true, ...result });
+
+      // Data minimization: do not echo extracted PII back in the client HTTP response (AUD-07)
+      res.json({
+        success: true,
+        kyc_score: result.kyc_score,
+        face_match_score: result.face_match_score,
+        auto_status: result.auto_status,
+        ...(result.note ? { note: result.note } : {}),
+      });
     } catch (err: unknown) {
       console.error("KYC Processing error:", err);
       res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  // Self-service privacy erasure of stored KYC identity documents after review
+  app.delete("/api/kyc/documents", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.user!.id;
+      const { data: profile, error: fetchErr } = await supabaseAdmin
+        .from("profiles")
+        .select("verification_status, documents")
+        .eq("id", userId)
+        .maybeSingle();
+
+      if (fetchErr || !profile) {
+        return res.status(404).json({ error: "Profile not found" });
+      }
+
+      if (profile.verification_status === "pending") {
+        return res.status(409).json({
+          error: "Documents cannot be deleted while verification review is pending.",
+        });
+      }
+
+      const docs = (profile.documents || {}) as Record<string, string | null>;
+      const paths = [docs.aadhaar, docs.pan, docs.selfie].filter(
+        (p): p is string => typeof p === "string" && p.startsWith(`verification/${userId}/`)
+      );
+
+      if (paths.length > 0) {
+        await supabaseAdmin.storage.from("identity_docs").remove(paths);
+      }
+
+      const { error: clearErr } = await supabaseAdmin
+        .from("profiles")
+        .update({
+          documents: {},
+          extracted_data: {},
+          documents_retain_until: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", userId);
+
+      if (clearErr) throw clearErr;
+
+      await supabaseAdmin.from("kyc_audit_logs").insert({
+        actor_id: userId,
+        target_user_id: userId,
+        action: "user_delete_docs",
+        reason: "User requested erasure of stored KYC documents",
+      });
+
+      return res.json({ success: true, removedCount: paths.length });
+    } catch (err: unknown) {
+      console.error("[kyc/documents DELETE] error:", err);
+      return res.status(500).json({ error: "Failed to delete stored documents." });
     }
   });
 
@@ -1013,17 +1072,7 @@ Return ONLY valid JSON with no markdown or extra text:
     }
   });
 
-  // ─── 23. QR TOKEN VERIFICATION (rate-limited + authenticated) ──────────────
-  const qrFailures = new Map<string, { count: number; resetAt: number }>();
-
-  // Periodic cleanup of rate limit map to prevent memory leak
-  setInterval(() => {
-    const now = Date.now();
-    for (const [key, val] of qrFailures.entries()) {
-      if (val.resetAt <= now) qrFailures.delete(key);
-    }
-  }, 60_000);
-
+  // ─── 23. QR TOKEN VERIFICATION (authoritative DB rate-limit + authenticated) ─
   app.post("/api/tasks/verify-qr", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const { token } = req.body;
@@ -1037,18 +1086,6 @@ Return ONLY valid JSON with no markdown or extra text:
       // Normalize token input
       const cleanToken = String(token).trim();
 
-      // Rate limiting: 5 failures per user+IP per 60 seconds
-      const ip = req.ip || req.socket.remoteAddress || "unknown";
-      const rateLimitKey = `${volunteerId}:${ip}`;
-      const now = Date.now();
-      const record = qrFailures.get(rateLimitKey);
-      if (record && record.resetAt > now && record.count >= 5) {
-        return res.status(429).json({
-          success: false,
-          error: "Too many failed attempts. Please wait 60 seconds.",
-        });
-      }
-
       const client = req.token ? getUserSupabaseClient(req.token) : supabaseAdmin;
       const { data, error } = await client.rpc('verify_qr_token', {
         p_token: cleanToken,
@@ -1058,20 +1095,10 @@ Return ONLY valid JSON with no markdown or extra text:
       if (error) throw error;
 
       const formatted = formatVerifyQrResult(data);
-      if (formatted.verified) {
-        // Clear rate limit on success
-        qrFailures.delete(rateLimitKey);
-        res.status(formatted.status).json(formatted.body);
-      } else {
-        // Track failure for rate limiting
-        const existing = qrFailures.get(rateLimitKey);
-        if (existing && existing.resetAt > now) {
-          existing.count++;
-        } else {
-          qrFailures.set(rateLimitKey, { count: 1, resetAt: now + 60_000 });
-        }
-        res.status(formatted.status).json(formatted.body);
+      if (formatted.retryAfter) {
+        res.setHeader("Retry-After", formatted.retryAfter);
       }
+      res.status(formatted.status).json(formatted.body);
     } catch (err: unknown) {
       console.error("QR verification error:", err);
       res.status(500).json({ error: "Internal server error" });

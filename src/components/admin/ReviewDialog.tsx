@@ -86,12 +86,12 @@ export default function ReviewDialog({
                   <h4 className="font-semibold text-sm mb-2">OCR Extracted Data</h4>
                   <div className="grid grid-cols-2 gap-4 text-sm">
                     <div>
-                      <span className="text-muted-foreground block text-xs">Name on Card</span>
+                      <span className="text-muted-foreground block text-xs">Name on ID</span>
                       <span className="font-medium text-foreground">{user.extracted_data?.name || "Not found"}</span>
                     </div>
                     <div>
-                      <span className="text-muted-foreground block text-xs">Aadhaar Number</span>
-                      <span className="font-medium text-foreground">{user.extracted_data?.aadhaar || "Not found"}</span>
+                      <span className="text-muted-foreground block text-xs">Masked ID (Last 4)</span>
+                      <span className="font-medium text-foreground">{user.extracted_data?.id_last4 || user.extracted_data?.aadhaar || "Not found"}</span>
                     </div>
                   </div>
                 </div>
