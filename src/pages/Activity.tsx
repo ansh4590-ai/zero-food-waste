@@ -2,12 +2,15 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../store";
 import { supabase, isValidSupabaseId } from "../lib/supabase";
+import { ROUTES, normalizeAppRoute } from "../lib/constants";
 import { useNotifications } from "../hooks/useNotifications";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
+import { Alert, AlertDescription, AlertTitle } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { EmptyState } from "../components/ui/EmptyState";
+import { toast } from "sonner";
 import {
   CheckCircle2,
   Truck,
@@ -25,6 +28,7 @@ import {
   Sparkles,
   CheckCheck,
   X,
+  AlertCircle,
 } from "lucide-react";
 
 type EventCategory = "all" | "alerts" | "donations" | "requests" | "deliveries";
@@ -116,27 +120,27 @@ function inferNotificationMeta(type: string, title: string): {
   const lowerTitle = (title || "").toLowerCase();
 
   if (t.includes("delivered") || t.includes("completed") || lowerTitle.includes("completed")) {
-    return { iconKey: "delivered", tone: "emerald", statusLabel: "Completed", defaultLink: "/dashboard" };
+    return { iconKey: "delivered", tone: "emerald", statusLabel: "Completed", defaultLink: ROUTES.DASHBOARD };
   }
   if (t.includes("picked_up") || lowerTitle.includes("picked up")) {
-    return { iconKey: "truck", tone: "blue", statusLabel: "In Transit", defaultLink: "/dashboard" };
+    return { iconKey: "truck", tone: "blue", statusLabel: "In Transit", defaultLink: ROUTES.DASHBOARD };
   }
   if (t.includes("dispatch") || t.includes("assigned") || lowerTitle.includes("dispatch") || lowerTitle.includes("pickup")) {
-    return { iconKey: "truck", tone: "purple", statusLabel: "Dispatch", defaultLink: "/volunteer" };
+    return { iconKey: "truck", tone: "purple", statusLabel: "Dispatch", defaultLink: ROUTES.TASKS };
   }
   if (t.includes("reservation") || t.includes("request")) {
-    return { iconKey: "utensils", tone: "amber", statusLabel: "Request", defaultLink: "/requests" };
+    return { iconKey: "utensils", tone: "amber", statusLabel: "Request", defaultLink: ROUTES.REQUESTS };
   }
   if (t.includes("kyc") || t.includes("verif")) {
-    return { iconKey: "shield", tone: "emerald", statusLabel: "Verification", defaultLink: "/verification" };
+    return { iconKey: "shield", tone: "emerald", statusLabel: "Verification", defaultLink: ROUTES.VERIFY };
   }
   if (t.includes("cancel") || t.includes("expir") || t.includes("reject")) {
-    return { iconKey: "cancelled", tone: "rose", statusLabel: "Cancelled", defaultLink: "/listings" };
+    return { iconKey: "cancelled", tone: "rose", statusLabel: "Cancelled", defaultLink: ROUTES.LISTINGS };
   }
   if (t.includes("listing")) {
-    return { iconKey: "package", tone: "blue", statusLabel: "Listing", defaultLink: "/listings" };
+    return { iconKey: "package", tone: "blue", statusLabel: "Listing", defaultLink: ROUTES.LISTINGS };
   }
-  return { iconKey: "bell", tone: "slate", statusLabel: "Update", defaultLink: "/notifications" };
+  return { iconKey: "bell", tone: "slate", statusLabel: "Update", defaultLink: ROUTES.NOTIFICATIONS };
 }
 
 function renderIcon(iconKey: string) {
@@ -184,9 +188,10 @@ function getStatusTone(status: string): { label: string; tone: Tone; iconKey: st
 export default function Activity() {
   const { user } = useAuthStore();
   const navigate = useNavigate();
-  const { notifications, unreadCount, markAsRead, markAllAsRead, refetch: refetchNotifications } = useNotifications();
+  const { notifications, unreadCount, error: notificationError, markAsRead, markAllAsRead, refetch: refetchNotifications } = useNotifications();
 
   const [domainEvents, setDomainEvents] = useState<ActivityEvent[]>([]);
+  const [domainError, setDomainError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [activeFilter, setActiveFilter] = useState<EventCategory>("all");
@@ -198,6 +203,7 @@ export default function Activity() {
       return;
     }
     if (showSpin) setIsRefreshing(true);
+    setDomainError(null);
 
     try {
       const [listingsRes, requestsRes, tasksRes] = await Promise.allSettled([
@@ -299,8 +305,35 @@ export default function Activity() {
             iconKey: st.iconKey,
             location: listing?.location_name,
             quantity: listing?.quantity_description,
-            link: "/volunteer",
+            link: ROUTES.TASKS,
           });
+        }
+      }
+
+      const failures: string[] = [];
+      for (const [label, res] of [
+        ["listings", listingsRes],
+        ["requests", requestsRes],
+        ["tasks", tasksRes],
+      ] as const) {
+        if (res.status === "rejected") {
+          const msg = res.reason instanceof Error ? res.reason.message : "Query failed";
+          console.error(`[Activity] ${label} query rejected:`, res.reason);
+          failures.push(`${label} (${msg})`);
+        } else if (res.value?.error) {
+          console.error(`[Activity] ${label} query error:`, res.value.error);
+          failures.push(label);
+        }
+      }
+
+      if (failures.length > 0) {
+        const errorMessage =
+          failures.length === 3
+            ? "Unable to load your activity history from the database. Please try again."
+            : `Some activity feeds could not be loaded (${failures.join(", ")}). Showing available events.`;
+        setDomainError(errorMessage);
+        if (showSpin) {
+          toast.error(errorMessage);
         }
       }
 
@@ -309,7 +342,12 @@ export default function Activity() {
         await refetchNotifications();
       }
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : "Failed to load activity history.";
       console.error("[Activity] Failed to load activity:", err);
+      setDomainError(errorMessage);
+      if (showSpin) {
+        toast.error(errorMessage);
+      }
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -333,7 +371,7 @@ export default function Activity() {
         statusLabel: meta.statusLabel,
         tone: meta.tone,
         iconKey: meta.iconKey,
-        link: n.link || meta.defaultLink,
+        link: normalizeAppRoute(n.link, meta.defaultLink),
         notificationId: n.id,
         unread: !n.read,
       };
@@ -435,6 +473,29 @@ export default function Activity() {
           </Button>
         </div>
       </div>
+
+      {(domainError || notificationError) && (
+        <Alert variant="destructive" className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+            <div>
+              <AlertTitle>Activity Data Issue</AlertTitle>
+              <AlertDescription>{domainError || notificationError}</AlertDescription>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void fetchDomainActivity(true);
+              void refetchNotifications();
+            }}
+            className="shrink-0 bg-background text-foreground"
+          >
+            Retry
+          </Button>
+        </Alert>
+      )}
 
       {/* Summary KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">

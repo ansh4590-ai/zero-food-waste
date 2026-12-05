@@ -79,7 +79,7 @@ export const FOOD_CATEGORIES = [
 
 // ─── API CONFIGURATION ─────────────────────────────────────────────────────
 /** Base URL for backend API calls. Falls back to relative `/api` for same-origin dev. */
-export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api";
+export const API_BASE = import.meta.env?.VITE_API_BASE_URL ?? "/api";
 
 // ─── GEOLOCATION / ROUTING CONFIGURATION ────────────────────────────────────
 export const GEO_CONFIG = {
@@ -135,3 +135,57 @@ export const MY_TASK_STATUSES: VolunteerStatus[] = [
 export const OSM_TILE_URL = "/api/tiles/osm/{z}/{x}/{y}.png";
 
 export const OSM_TILE_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+
+// ─── SHARED APPLICATION ROUTES (AUD-09) ─────────────────────────────────────
+export const ROUTES = {
+  HOME: "/",
+  DASHBOARD: "/dashboard",
+  LISTINGS: "/listings",
+  ADD_LISTING: "/add-listing",
+  MAP: "/map",
+  REQUESTS: "/requests",
+  TASKS: "/tasks",
+  VERIFY: "/verify",
+  PROFILE: "/profile",
+  ACTIVITY: "/activity",
+  SETTINGS: "/settings",
+  NOTIFICATIONS: "/notifications",
+  SUPPORT: "/support",
+  ADMIN: "/admin",
+} as const;
+
+const LEGACY_ROUTE_REWRITES: Array<[string, string]> = [
+  ["/volunteer", ROUTES.TASKS],
+  ["/verification", ROUTES.VERIFY],
+];
+
+/**
+ * Normalizes legacy/mistyped internal route paths (e.g. /volunteer -> /tasks,
+ * /verification -> /verify) while preserving query strings and hashes.
+ */
+export function normalizeAppRoute(
+  rawPath?: string | null,
+  fallback: string = ROUTES.DASHBOARD
+): string {
+  if (!rawPath) return fallback;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return fallback;
+
+  // Preserve external links untouched if any appear
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const suffixIdx = normalized.search(/[?#]/);
+  const pathname = suffixIdx === -1 ? normalized : normalized.slice(0, suffixIdx);
+  const suffix = suffixIdx === -1 ? "" : normalized.slice(suffixIdx);
+  const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+
+  for (const [legacyPrefix, target] of LEGACY_ROUTE_REWRITES) {
+    if (cleanPath === legacyPrefix || cleanPath.startsWith(`${legacyPrefix}/`)) {
+      return `${target}${cleanPath.slice(legacyPrefix.length)}${suffix}`;
+    }
+  }
+
+  return `${cleanPath}${suffix}`;
+}
+

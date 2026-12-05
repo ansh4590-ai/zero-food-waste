@@ -14,6 +14,9 @@ import {
   readBoundedBlob,
   redactExtractedIdentity,
 } from "./server/kycValidation.js";
+import { predictRegionalDemand } from "./server/demandPrediction.js";
+import { optimizeDeliveryRoute } from "./server/routeOptimizer.js";
+import { validateSupportReportPayload } from "./server/supportReports.js";
 import { RekognitionClient, CompareFacesCommand } from "@aws-sdk/client-rekognition";
 import vision from "@google-cloud/vision";
 import cors from "cors";
@@ -111,6 +114,14 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many admin registration attempts. Try again later.' },
+  });
+
+  const supportLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many support submissions. Please wait a minute before trying again.' },
   });
 
   // ─── HEALTH CHECK ──────────────────────────────────────────────────────────
@@ -486,79 +497,21 @@ Return ONLY valid JSON with no markdown or extra text:
     res.json({ is_anomaly, anomaly_score, reason, method: "heuristic_rule_based" });
   });
 
-  // 14. Demand Prediction
-  app.post("/api/predict-demand", requireAuth, (req, res) => {
-    if (process.env.NODE_ENV === "production") {
-      return res.status(503).json({
-        error: "Demand prediction ML model is not yet configured for production."
-      });
+  // 14. Demand Prediction (historical 30d spatial demand aggregation — works in dev & prod)
+  app.post("/api/predict-demand", requireAuth, async (req, res) => {
+    try {
+      const result = await predictRegionalDemand(supabaseAdmin, req.body);
+      return res.status(result.status).json(result.body);
+    } catch (err: unknown) {
+      console.error("[predict-demand] error:", err);
+      return res.status(503).json({ error: "Unable to compute demand forecast right now." });
     }
-
-    const { latMin, latMax, lngMin, lngMax } = req.body;
-    
-    // Mock time-series prediction based on bounding box
-    const predicted_meals = Math.floor(Math.random() * 500) + 100;
-    
-    res.json({
-      predicted_meals_needed_24h: predicted_meals,
-      top_3_food_types: ["cooked_meal", "raw_produce", "packaged_food"],
-      confidence_level: 0.82,
-      is_simulation: true
-    });
   });
 
-  // 15. Route Optimizer (Nearest Neighbor TSP)
+  // 15. Route Optimizer (Nearest Neighbor TSP with coordinate & size validation)
   app.post("/api/optimize-route", requireAuth, (req, res) => {
-    const { startLocation, stops } = req.body;
-    
-    if (!startLocation || !stops || !Array.isArray(stops)) {
-      return res.status(400).json({ error: "Invalid input" });
-    }
-
-    // Haversine distance function
-    const getDistance = (p1: { lat: number; lng: number }, p2: { lat: number; lng: number }) => {
-      const R = 6371; // Radius of the earth in km
-      const dLat = (p2.lat - p1.lat) * (Math.PI / 180);
-      const dLon = (p2.lng - p1.lng) * (Math.PI / 180);
-      const a = 
-        Math.sin(dLat/2) * Math.sin(dLat/2) +
-        Math.cos(p1.lat * (Math.PI / 180)) * Math.cos(p2.lat * (Math.PI / 180)) * 
-        Math.sin(dLon/2) * Math.sin(dLon/2); 
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a)); 
-      return R * c; // Distance in km
-    };
-
-    let unvisited = [...stops];
-    let currentLocation = startLocation;
-    let optimizedOrder = [];
-    let totalDistance = 0;
-
-    while (unvisited.length > 0) {
-      let nearestIdx = 0;
-      let minDistance = Infinity;
-
-      for (let i = 0; i < unvisited.length; i++) {
-        const dist = getDistance(currentLocation, unvisited[i]);
-        if (dist < minDistance) {
-          minDistance = dist;
-          nearestIdx = i;
-        }
-      }
-
-      const nextStop = unvisited.splice(nearestIdx, 1)[0];
-      optimizedOrder.push(nextStop);
-      totalDistance += minDistance;
-      currentLocation = nextStop;
-    }
-
-    // Assuming average speed of 30 km/h in city
-    const estimatedTimeMinutes = Math.round((totalDistance / 30) * 60) + (stops.length * 10); // 10 mins per stop
-
-    res.json({
-      optimized_visit_order: optimizedOrder,
-      total_estimated_distance_km: parseFloat(totalDistance.toFixed(2)),
-      estimated_total_time_minutes: estimatedTimeMinutes
-    });
+    const result = optimizeDeliveryRoute(req.body?.startLocation, req.body?.stops);
+    return res.status(result.status).json(result.body);
   });
 
   // AI Clients for KYC
@@ -884,6 +837,128 @@ Return ONLY valid JSON with no markdown or extra text:
     } catch (err: unknown) {
       console.error("[kyc/documents DELETE] error:", err);
       return res.status(500).json({ error: "Failed to delete stored documents." });
+    }
+  });
+
+  // 16b. Account Self-Deletion (AUD-10)
+  app.delete("/api/account", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.user!.id;
+      const { data: prep, error: prepErr } = await supabaseAdmin.rpc(
+        "prepare_user_account_deletion",
+        { p_user_id: userId }
+      );
+
+      if (prepErr) {
+        console.error("[account DELETE] cleanup RPC failed:", prepErr);
+        return res.status(500).json({ error: "Could not prepare account for deletion." });
+      }
+
+      const prepData = prep as {
+        success?: boolean;
+        code?: string;
+        error?: string;
+        identity_paths?: string[];
+        listing_urls?: string[];
+      } | null;
+
+      if (prepData?.success !== true) {
+        const status = prepData?.code === "ACTIVE_DELIVERY" ? 409 : 400;
+        return res.status(status).json({
+          error: prepData?.error || "Account cannot be deleted right now.",
+        });
+      }
+
+      // Clean up identity documents from private storage
+      const idPaths = (prepData.identity_paths ?? []).filter(
+        (p): p is string => typeof p === "string" && p.startsWith(`verification/${userId}/`)
+      );
+      if (idPaths.length > 0) {
+        await supabaseAdmin.storage.from("identity_docs").remove(idPaths);
+      }
+
+      // Clean up public food listing photos owned by the user
+      const foodPaths = (prepData.listing_urls ?? [])
+        .map((url) => {
+          const marker = "/storage/v1/object/public/food_images/";
+          const idx = typeof url === "string" ? url.indexOf(marker) : -1;
+          return idx >= 0 ? url.slice(idx + marker.length) : null;
+        })
+        .filter((p): p is string => Boolean(p && p.startsWith(`${userId}/`)));
+
+      if (foodPaths.length > 0) {
+        await supabaseAdmin.storage.from("food_images").remove(foodPaths);
+      }
+
+      const { error: deleteErr } = await supabaseAdmin.auth.admin.deleteUser(userId);
+      if (deleteErr) {
+        console.error("[account DELETE] auth deleteUser failed:", deleteErr);
+        return res.status(500).json({ error: "Failed to remove user authentication record." });
+      }
+
+      return res.json({ success: true });
+    } catch (err: unknown) {
+      console.error("[account DELETE] unexpected error:", err);
+      return res.status(500).json({ error: "Failed to delete account." });
+    }
+  });
+
+  // 16c. Support & Safety Incident Reporting (AUD-13)
+  app.post("/api/support/report", supportLimiter, extractUser, async (req: AuthenticatedRequest, res) => {
+    try {
+      const check = validateSupportReportPayload(req.body);
+      if (check.valid === false) {
+        return res.status(400).json({ error: check.error });
+      }
+      const report = check.value;
+
+      const { data: ticket, error: insertErr } = await supabaseAdmin
+        .from("support_tickets")
+        .insert({
+          user_id: req.user?.id ?? null,
+          name: report.name,
+          email: report.email,
+          category: report.category,
+          severity: report.severity,
+          subject: report.subject,
+          description: report.description,
+        })
+        .select("id, status, created_at")
+        .single();
+
+      if (insertErr || !ticket) {
+        console.error("[support/report] insert failed:", insertErr);
+        return res.status(500).json({ error: "Failed to record support report." });
+      }
+
+      // Notify admins immediately for Safety Incidents or high/critical severity reports
+      if (report.category === "Safety Incident" || report.severity !== "normal") {
+        const { data: admins } = await supabaseAdmin
+          .from("profiles")
+          .select("id")
+          .eq("role", "admin");
+
+        if (admins?.length) {
+          await supabaseAdmin.from("notifications").insert(
+            admins.map((a: { id: string }) => ({
+              user_id: a.id,
+              title: `Safety Report (${report.severity.toUpperCase()})`,
+              message: `${report.subject || report.category}: reported by ${report.name}`,
+              type: "safety_report",
+              link: "/admin",
+            }))
+          );
+        }
+      }
+
+      return res.status(201).json({
+        success: true,
+        ticketId: ticket.id,
+        status: ticket.status,
+      });
+    } catch (err: unknown) {
+      console.error("[support/report] unexpected error:", err);
+      return res.status(500).json({ error: "Unable to submit report right now." });
     }
   });
 

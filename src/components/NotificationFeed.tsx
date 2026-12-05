@@ -1,6 +1,7 @@
 import { Bell, Check, CircleCheck, Package, Truck } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { type Notification, useNotifications } from "../hooks/useNotifications";
+import { normalizeAppRoute } from "../lib/constants";
 
 const icons = { task_assigned: Package, picked_up: Truck, delivered: CircleCheck };
 
@@ -30,7 +31,7 @@ export function NotificationFeed({ items, compact = false, onNavigate }: {
             <Row
               onClick={Row === "button" ? () => {
                 if (!item.read) void markAsRead(item.id);
-                if (item.link) { onNavigate?.(); navigate(item.link); }
+                if (item.link) { onNavigate?.(); navigate(normalizeAppRoute(item.link)); }
               } : undefined}
               className="flex min-w-0 flex-1 items-start gap-3 rounded-md py-3 text-left focus-visible:outline-primary"
             >

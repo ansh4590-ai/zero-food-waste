@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { ArrowLeft, Inbox } from "lucide-react";
+import { AlertCircle, ArrowLeft, Inbox } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { Alert, AlertDescription } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { NotificationFeed } from "../components/NotificationFeed";
 import { useNotifications, type Notification } from "../hooks/useNotifications";
@@ -16,7 +17,7 @@ function dayLabel(value: string) {
 
 export default function Notifications() {
   const navigate = useNavigate();
-  const { notifications, unreadCount, markAllAsRead, isLoading } = useNotifications();
+  const { notifications, unreadCount, markAllAsRead, isLoading, error, refetch } = useNotifications();
   const [unreadOnly, setUnreadOnly] = useState(false);
   const groups = new Map<string, Notification[]>();
   for (const item of notifications) {
@@ -45,6 +46,17 @@ export default function Notifications() {
         </div>
         {unreadCount > 0 && <Button size="sm" variant="ghost" onClick={() => void markAllAsRead()}>Mark all read</Button>}
       </div>
+      {error && (
+        <Alert variant="destructive" className="mb-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={16} />
+            <AlertDescription>{error}</AlertDescription>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => void refetch()} className="bg-background text-foreground shrink-0">
+            Retry
+          </Button>
+        </Alert>
+      )}
       {groups.size === 0 && <div role="status" className="rounded-xl border border-border py-12 text-center text-sm text-muted-foreground">
         <Inbox size={24} className="mx-auto mb-3" />
         {isLoading ? "Loading notifications…" : unreadOnly ? "No unread notifications" : "No notifications yet"}

@@ -14,6 +14,8 @@ import {
   type ReactNode,
 } from "react";
 import { supabase, isValidSupabaseId } from "../lib/supabase";
+import { ROUTES, normalizeAppRoute } from "../lib/constants";
+import { useRealtimeHealth } from "../hooks/useRealtimeHealth";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../store";
@@ -35,6 +37,7 @@ interface NotificationContextValue {
   notifications: Notification[];
   unreadCount: number;
   isLoading: boolean;
+  error: string | null;
   markAsRead: (id: string) => Promise<void>;
   markAllAsRead: () => Promise<void>;
   refetch: () => Promise<void>;
@@ -61,39 +64,51 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const { user } = useAuthStore();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Track the single active channel so we never create duplicates
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  // Guard against out-of-order fetch responses during rapid user switches/refreshes
+  const fetchRevisionRef = useRef(0);
 
   // ── Fetch ──────────────────────────────────────────────────────────────────
   const fetchNotifications = useCallback(async () => {
-    if (!user) {
+    const revision = ++fetchRevisionRef.current;
+    if (!user || !isValidSupabaseId(user.id)) {
       setNotifications([]);
+      setError(null);
+      setIsLoading(false);
       return;
     }
-    // Guard: validate Supabase UUID before making database queries
-    if (!isValidSupabaseId(user.id)) {
-      setNotifications([]);
-      return;
-    }
+
     setIsLoading(true);
+    setError(null);
     try {
-      const { data, error } = await supabase
+      const { data, error: fetchErr } = await supabase
         .from("notifications")
         .select("id, user_id, type, title, message, link, read, created_at")
         .eq("user_id", user.id)
         .order("created_at", { ascending: false })
         .limit(50);
-      if (error) {
-        // Table might not exist yet — fail silently so the app never crashes
-        if (import.meta.env.DEV) console.warn("notifications fetch error:", (error as Error).message);
+
+      if (fetchRevisionRef.current !== revision) return;
+
+      if (fetchErr) {
+        console.error("notifications fetch error:", fetchErr.message);
+        setError("Unable to load notifications right now.");
         return;
       }
+
       setNotifications(data || []);
+      setError(null);
     } catch (err) {
-      if (import.meta.env.DEV) console.warn("notifications fetch threw:", err);
+      if (fetchRevisionRef.current !== revision) return;
+      console.error("notifications fetch threw:", err);
+      setError("Unable to load notifications right now.");
     } finally {
-      setIsLoading(false);
+      if (fetchRevisionRef.current === revision) {
+        setIsLoading(false);
+      }
     }
   }, [user]);
 
@@ -110,7 +125,11 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     }
 
     // Guard: validate UUID before subscribing
-    if (!user || !isValidSupabaseId(user.id)) return;
+    if (!user || !isValidSupabaseId(user.id)) {
+      setNotifications([]);
+      setError(null);
+      return;
+    }
 
     try {
       // Deterministic, stable channel name — exactly one per user session
@@ -128,10 +147,11 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
           (payload) => {
             const newNotif = payload.new as Notification;
             setNotifications((prev) => [newNotif, ...prev.filter(n => n.id !== newNotif.id)].slice(0, 50));
+            const targetRoute = normalizeAppRoute(newNotif.link, ROUTES.NOTIFICATIONS);
             toast(newNotif.title, {
               id: newNotif.id,
               description: newNotif.message,
-              action: { label: "View", onClick: () => navigateRef.current(newNotif.link || "/notifications") },
+              action: { label: "View", onClick: () => navigateRef.current(targetRoute) },
             });
           }
         )
@@ -153,6 +173,19 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
             );
           }
         )
+        .on(
+          "postgres_changes",
+          {
+            event: "DELETE",
+            schema: "public",
+            table: "notifications",
+          },
+          (payload) => {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (!deletedId) return;
+            setNotifications((prev) => prev.filter((n) => n.id !== deletedId));
+          }
+        )
         .subscribe();
 
       channelRef.current = channel;
@@ -168,30 +201,69 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     };
   }, [user]);
 
+  useRealtimeHealth(fetchNotifications);
+
   // ── Mutations ─────────────────────────────────────────────────────────────
   const markAsRead = useCallback(async (id: string) => {
-    // Optimistic
+    if (!user || !isValidSupabaseId(user.id)) return;
+
+    let previousReadState: boolean | undefined;
     setNotifications((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+      prev.map((n) => {
+        if (n.id === id) {
+          previousReadState = n.read;
+          return { ...n, read: true };
+        }
+        return n;
+      })
     );
+
     try {
-      await supabase.from("notifications").update({ read: true }).eq("id", id);
+      const { error: updateErr } = await supabase
+        .from("notifications")
+        .update({ read: true })
+        .eq("id", id)
+        .eq("user_id", user.id);
+
+      if (updateErr) throw updateErr;
     } catch (err) {
-      if (import.meta.env.DEV) console.warn("markAsRead failed:", err);
+      console.error("markAsRead failed:", err);
+      setNotifications((prev) =>
+        prev.map((n) =>
+          n.id === id ? { ...n, read: previousReadState ?? false } : n
+        )
+      );
+      toast.error("Could not mark notification as read.");
     }
-  }, []);
+  }, [user]);
 
   const markAllAsRead = useCallback(async () => {
-    if (!user) return;
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    if (!user || !isValidSupabaseId(user.id)) return;
+
+    const prevReadById = new Map<string, boolean>();
+    setNotifications((prev) =>
+      prev.map((n) => {
+        prevReadById.set(n.id, n.read);
+        return { ...n, read: true };
+      })
+    );
+
     try {
-      await supabase
+      const { error: updateErr } = await supabase
         .from("notifications")
         .update({ read: true })
         .eq("user_id", user.id)
         .eq("read", false);
+
+      if (updateErr) throw updateErr;
     } catch (err) {
-      if (import.meta.env.DEV) console.warn("markAllAsRead failed:", err);
+      console.error("markAllAsRead failed:", err);
+      setNotifications((prev) =>
+        prev.map((n) =>
+          prevReadById.has(n.id) ? { ...n, read: prevReadById.get(n.id)! } : n
+        )
+      );
+      toast.error("Could not mark all notifications as read.");
     }
   }, [user]);
 
@@ -204,6 +276,7 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
         notifications,
         unreadCount,
         isLoading,
+        error,
         markAsRead,
         markAllAsRead,
         refetch: fetchNotifications,
