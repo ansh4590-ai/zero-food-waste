@@ -352,14 +352,19 @@ interface QRScannerModalProps {
   volunteerId: string;
   /** Called on successful QR verification with the new status */
   onVerified: (newStatus: string) => void;
+  /** Called when food expired before or during transit and delivery must switch to safe disposal */
+  onUnsafeHandoff?: (info: { code?: string; message: string; taskId?: string }) => void;
+  /** Called when pickup QR is blocked because the food already expired */
+  onPickupExpired?: () => void;
 }
 
 export function QRScannerModal({
-  open, onOpenChange, scanType, volunteerId, onVerified,
+  open, onOpenChange, scanType, volunteerId, onVerified, onUnsafeHandoff, onPickupExpired,
 }: QRScannerModalProps) {
   const [isVerifying, setIsVerifying] = useState(false);
   const isVerifyingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [unsafeBlock, setUnsafeBlock] = useState<{ code?: string; message: string; taskId?: string } | null>(null);
   const [verified, setVerified] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraRetryCount, setCameraRetryCount] = useState(0);
@@ -380,6 +385,10 @@ export function QRScannerModal({
   onVerifiedRef.current = onVerified;
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
+  const onUnsafeHandoffRef = useRef(onUnsafeHandoff);
+  onUnsafeHandoffRef.current = onUnsafeHandoff;
+  const onPickupExpiredRef = useRef(onPickupExpired);
+  onPickupExpiredRef.current = onPickupExpired;
 
   const label = scanType === "pickup" ? "Pickup" : "Delivery";
 
@@ -387,6 +396,7 @@ export function QRScannerModal({
   useEffect(() => {
     if (open) {
       setError(null);
+      setUnsafeBlock(null);
       setVerified(false);
       setCameraError(null);
       setCameraRetryCount(0);
@@ -465,8 +475,19 @@ export function QRScannerModal({
           onOpenChangeRef.current(false);
         }, 1500);
         timersRef.current.push(closeTimer);
+      } else if (data?.unsafeHandoffRequired === true || data?.code === "FOOD_EXPIRED_IN_TRANSIT") {
+        const message = data?.error || "Food expired during transit and must not be delivered.";
+        if (html5QrRef.current) {
+          try { await html5QrRef.current.stop(); } catch {}
+          try { html5QrRef.current.clear(); } catch {}
+          html5QrRef.current = null;
+        }
+        setUnsafeBlock({ code: data?.code, message, taskId: data?.taskId });
       } else {
         setError(data?.error || "Verification failed. Please scan again.");
+        if (data?.code === "FOOD_EXPIRED") {
+          onPickupExpiredRef.current?.();
+        }
         hasScannedRef.current = false; // Allow retry
         lastScannedRef.current = "";   // Allow re-scanning same QR after failure
         const resumeTimer = setTimeout(() => {
@@ -490,7 +511,7 @@ export function QRScannerModal({
 
   // Initialize camera scanner — stable lifecycle, only restarts on open or explicit retry
   useEffect(() => {
-    if (!open || verified) return;
+    if (!open || verified || unsafeBlock) return;
 
     let scanner: Html5QrcodeScanner | null = null;
     let isMounted = true;
@@ -630,6 +651,38 @@ export function QRScannerModal({
               >
                 Continue
               </Button>
+            </div>
+          ) : unsafeBlock ? (
+            /* ─── Food Safety Block (Expired in Transit) ─── */
+            <div className="flex flex-col items-center gap-3 py-6 text-center">
+              <div className="w-16 h-16 rounded-full bg-red-500/20 flex items-center justify-center">
+                <AlertTriangle className="w-8 h-8 text-red-400" />
+              </div>
+              <p className="font-bold text-lg text-red-400">Food Safety Hold</p>
+              <p className="text-sm text-white/75 max-w-xs">
+                {unsafeBlock.message}
+              </p>
+              <div className="flex gap-2 mt-2 w-full justify-center">
+                <Button
+                  variant="outline"
+                  onClick={() => onOpenChange(false)}
+                  className="border-white/15 text-white/70 hover:bg-white/10"
+                >
+                  Close
+                </Button>
+                {onUnsafeHandoff && (
+                  <Button
+                    onClick={() => {
+                      const info = unsafeBlock;
+                      onOpenChange(false);
+                      onUnsafeHandoff(info);
+                    }}
+                    className="bg-red-500 hover:bg-red-600 text-white font-bold"
+                  >
+                    Report Unsafe / Dispose Safely
+                  </Button>
+                )}
+              </div>
             </div>
           ) : cameraError ? (
             /* ─── Camera Error State (No manual entry fallback) ─── */

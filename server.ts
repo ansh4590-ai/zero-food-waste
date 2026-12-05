@@ -6,6 +6,7 @@ import dotenv from "dotenv";
 import { evaluateSpoilageRisk } from "./server/spoilage.js";
 import { handleTaskProofUpload } from "./server/proofUpload.js";
 import { handleStaleTaskCleanup, isValidCronAuthorization } from "./server/cleanupStaleTasks.js";
+import { formatVerifyQrResult, handleReportUnsafeHandoff } from "./server/qrSafety.js";
 import { RekognitionClient, CompareFacesCommand } from "@aws-sdk/client-rekognition";
 import vision from "@google-cloud/vision";
 import cors from "cors";
@@ -1056,15 +1057,11 @@ Return ONLY valid JSON with no markdown or extra text:
 
       if (error) throw error;
 
-      if (data?.success) {
+      const formatted = formatVerifyQrResult(data);
+      if (formatted.verified) {
         // Clear rate limit on success
         qrFailures.delete(rateLimitKey);
-        res.json({
-          success: true,
-          newStatus: data.new_status,
-          taskId: data.task_id,
-          type: data.type,
-        });
+        res.status(formatted.status).json(formatted.body);
       } else {
         // Track failure for rate limiting
         const existing = qrFailures.get(rateLimitKey);
@@ -1073,10 +1070,29 @@ Return ONLY valid JSON with no markdown or extra text:
         } else {
           qrFailures.set(rateLimitKey, { count: 1, resetAt: now + 60_000 });
         }
-        res.status(400).json({ success: false, error: data?.error || "Verification failed" });
+        res.status(formatted.status).json(formatted.body);
       }
     } catch (err: unknown) {
       console.error("QR verification error:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  // ─── 24b. REPORT UNSAFE / EXPIRED FOOD HANDOFF ─────────────────────────────
+  app.post("/api/tasks/:taskId/report-unsafe", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const client = req.token ? getUserSupabaseClient(req.token) : supabaseAdmin;
+      const result = await handleReportUnsafeHandoff({
+        client,
+        taskId: req.params.taskId,
+        volunteerId: req.user!.id,
+        reason: req.body?.reason,
+        notes: req.body?.notes,
+        disposalConfirmed: req.body?.disposal_confirmed,
+      });
+      res.status(result.status).json(result.body);
+    } catch (err: unknown) {
+      console.error("Unsafe handoff report error:", err);
       res.status(500).json({ error: "Internal server error" });
     }
   });

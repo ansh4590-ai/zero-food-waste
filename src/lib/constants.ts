@@ -102,6 +102,7 @@ export const RPC = {
   CLAIM_TASK:             "claim_volunteer_task",
   HANDLE_ASSIGNMENT:      "handle_task_assignment",
   ABORT_TASK:             "abort_volunteer_task",
+  REPORT_UNSAFE_HANDOFF:  "report_unsafe_food_handoff",
 } as const;
 
 // ─── SUPABASE TABLE NAMES ───────────────────────────────────────────────────

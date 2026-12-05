@@ -294,4 +294,37 @@ test.describe('Physical QR-Only & Lifecycle Enforcement', () => {
     expect(verifyCallCount).toBe(1);
   });
 
+  // ── 10. Food expired in transit triggers Food Safety Hold & unsafe handoff ─
+  test('Scanner modal switches to Food Safety Hold when delivery food expired in transit', async ({ page }) => {
+    await page.addInitScript(SCANNER_MOCK_SCRIPT);
+
+    await page.route('**/api/tasks/verify-qr', async route => {
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          code: 'FOOD_EXPIRED_IN_TRANSIT',
+          unsafeHandoffRequired: true,
+          taskId: '11111111-1111-4111-8111-111111111111',
+          error: 'Delivery blocked: food expired during transit and must not be handed off.',
+        }),
+      });
+    });
+
+    await page.goto('/test-qr');
+    await page.getByTestId('open-scanner-btn').click();
+    await expect(page.locator('role=dialog')).toBeVisible();
+    await page.waitForTimeout(600);
+
+    await page.evaluate(() => (window as any).__triggerScan('expired-transit-qr'));
+
+    await expect(page.getByText(/Food Safety Hold/i)).toBeVisible({ timeout: 5_000 });
+    const reportBtn = page.getByRole('button', { name: /Report Unsafe \/ Dispose Safely/i });
+    await expect(reportBtn).toBeVisible();
+    await reportBtn.click();
+
+    await expect(page.getByTestId('unsafe-result')).toContainText('Delivery blocked');
+  });
+
 });

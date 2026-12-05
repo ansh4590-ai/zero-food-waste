@@ -9,6 +9,7 @@ export default function QRTestHarness() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerType, setScannerType] = useState<"pickup" | "delivery">("pickup");
   const [lastVerifiedStatus, setLastVerifiedStatus] = useState<string | null>(null);
+  const [unsafeNotice, setUnsafeNotice] = useState<string | null>(null);
 
   return (
     <div className="p-8 max-w-4xl mx-auto space-y-8 bg-background min-h-screen">
@@ -53,11 +54,18 @@ export default function QRTestHarness() {
         scanType={scannerType}
         volunteerId="fb5bf226-d896-4de1-ab33-a260044e6242"
         onVerified={status => setLastVerifiedStatus(status)}
+        onUnsafeHandoff={info => setUnsafeNotice(info.message)}
       />
 
       {lastVerifiedStatus && (
         <div data-testid="verified-result" className="p-4 bg-emerald-500/20 text-emerald-400 rounded-lg">
           Verified status: {lastVerifiedStatus}
+        </div>
+      )}
+
+      {unsafeNotice && (
+        <div data-testid="unsafe-result" className="p-4 bg-red-500/20 text-red-400 rounded-lg">
+          Unsafe handoff triggered: {unsafeNotice}
         </div>
       )}
     </div>

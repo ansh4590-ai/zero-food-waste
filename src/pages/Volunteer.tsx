@@ -247,6 +247,13 @@ export default function Volunteer() {
   const [abortReason, setAbortReason] = useState("");
   const [isAborting, setIsAborting] = useState(false);
 
+  // Unsafe / Expired food handoff state
+  const [unsafeModal, setUnsafeModal] = useState<{ open: boolean; taskId: string; taskName: string }>({ open: false, taskId: '', taskName: '' });
+  const [unsafeReason, setUnsafeReason] = useState("food_expired_in_transit");
+  const [unsafeNotes, setUnsafeNotes] = useState("");
+  const [disposalConfirmed, setDisposalConfirmed] = useState(false);
+  const [isReportingUnsafe, setIsReportingUnsafe] = useState(false);
+
   const [missingLocationModal, setMissingLocationModal] = useState(false);
 
   // QR scanner state
@@ -793,10 +800,35 @@ export default function Volunteer() {
     }
   };
 
-  const checkGracePeriod = (task: VolunteerTask) => {
+  const isFoodExpired = (task: VolunteerTask) =>
+    Boolean(task.expiryTime && new Date(task.expiryTime).getTime() <= Date.now());
+
+  const openUnsafeModalForTask = (task: VolunteerTask, defaultReason?: string) => {
+    setUnsafeReason(defaultReason || (task.status === "picked_up" ? "food_expired_in_transit" : "food_expired_before_pickup"));
+    setUnsafeNotes("");
+    setDisposalConfirmed(false);
+    setUnsafeModal({ open: true, taskId: task.id, taskName: task.name });
+  };
+
+  const checkPickupSafety = (task: VolunteerTask) => {
+    if (isFoodExpired(task)) {
+      toast.error("Food listing has passed its safety expiry time and cannot be picked up.", {
+        description: "Report expired/unsafe food to close this task without distributing it.",
+      });
+      openUnsafeModalForTask(task, "food_expired_before_pickup");
+      return false;
+    }
+    if (task.pickupWindowStart && Date.now() < new Date(task.pickupWindowStart).getTime()) {
+      toast.error("Pickup window has not opened yet.");
+      return false;
+    }
+    if (task.pickupWindowEnd && Date.now() > new Date(task.pickupWindowEnd).getTime()) {
+      toast.error("Pickup window has already closed. Pickup blocked for food safety.");
+      return false;
+    }
     const windowStatus = getPickupWindowStatus(task.pickupWindowStart, task.pickupWindowEnd);
     if (windowStatus === 'expired') {
-      toast.error("Pickup window has expired (including the 15m grace period). Action blocked.");
+      toast.error("Pickup window has expired. Action blocked.");
       return false;
     }
     return true;
@@ -805,7 +837,7 @@ export default function Volunteer() {
   // ─── QR-DRIVEN VERIFICATION ────────────────────────────────────────────────
   const handleOpenPickupQR = (task: VolunteerTask) => {
     if (isOffline) { toast.error("You are offline."); return; }
-    if (!checkGracePeriod(task)) return;
+    if (!checkPickupSafety(task)) return;
     setQrScan({ open: true, type: 'pickup', taskId: task.id });
     // Store active task for verification context
     setActiveTaskId(task.id);
@@ -813,6 +845,13 @@ export default function Volunteer() {
 
   const handleOpenDeliveryQR = (task: VolunteerTask) => {
     if (isOffline) { toast.error("You are offline."); return; }
+    if (isFoodExpired(task)) {
+      toast.error("Delivery blocked: this food passed its safety expiry time in transit.", {
+        description: "Do not distribute expired food. Record safe disposal to close the task.",
+      });
+      openUnsafeModalForTask(task, "food_expired_in_transit");
+      return;
+    }
     setQrScan({ open: true, type: 'delivery', taskId: task.id });
     setActiveTaskId(task.id);
   };
@@ -896,6 +935,57 @@ export default function Volunteer() {
       toast.error((err as Error).message || "Failed to abort task");
     } finally {
       setIsAborting(false);
+    }
+  };
+
+  const handleReportUnsafeHandoff = async () => {
+    if (!user?.id) {
+      toast.error("User not authenticated");
+      return;
+    }
+    if (!unsafeReason.trim()) {
+      toast.error("Please select a food safety reason.");
+      return;
+    }
+    if (!disposalConfirmed) {
+      toast.error("Please confirm the expired/unsafe food will not be distributed and will be safely disposed.");
+      return;
+    }
+    if (isReportingUnsafe) return;
+
+    setIsReportingUnsafe(true);
+    try {
+      const { data, error } = await supabase.rpc(RPC.REPORT_UNSAFE_HANDOFF, {
+        p_task_id: unsafeModal.taskId,
+        p_volunteer_id: user.id,
+        p_reason: unsafeReason,
+        p_notes: unsafeNotes.trim() || null,
+        p_disposal_confirmed: true,
+      });
+
+      if (error) throw error;
+      if (!data?.success) throw new Error(data?.error || "Failed to record unsafe handoff.");
+
+      toast.success("Unsafe / Expired Food Recorded", {
+        description: "The listing has been marked expired and both donor and receiver were notified.",
+        style: { background: "#171a1a", color: "#f5f3ef", border: "1px solid #f59e0b" },
+      });
+
+      setMyTasks(prev => prev.filter(t => t.id !== unsafeModal.taskId));
+      if (activeTaskId === unsafeModal.taskId) {
+        setActiveTaskId(null);
+        setRouteOne(null);
+        setRouteTwo(null);
+        setDynamicETA(null);
+      }
+      setUnsafeModal({ open: false, taskId: '', taskName: '' });
+      setUnsafeNotes("");
+      setDisposalConfirmed(false);
+      await fetchTasks();
+    } catch (err: unknown) {
+      toast.error((err as Error).message || "Failed to close unsafe food task");
+    } finally {
+      setIsReportingUnsafe(false);
     }
   };
 
@@ -1105,23 +1195,28 @@ export default function Volunteer() {
                               </div>
                             )}
 
-                            {/* Safety countdown for active tasks */}
-                            {isActive && task.estimatedSafeHours && (() => {
+                            {/* Safety countdown for active/assigned/in-transit tasks */}
+                            {(() => {
                               const expInfo = getSafeExpirationInfo(task.expiryTime);
                               if (!expInfo) return null;
+                              if (!isActive && !expInfo.expired) return null;
                               return (
-                                <div className={`text-[10px] font-semibold flex items-center gap-1.5 mb-3 px-2 py-1 rounded-lg border ${expInfo.expired ? 'bg-red-500/10 border-red-500/20 text-red-400' :
+                                <div className={`text-[10px] font-semibold flex items-center gap-1.5 mb-3 px-2 py-1 rounded-lg border ${expInfo.expired ? 'bg-red-500/10 border-red-500/30 text-red-400' :
                                   (expInfo.diffH ?? 99) < 2 ? 'bg-amber-500/10 border-amber-500/20 text-amber-400' :
                                     'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
                                   }`}>
-                                  <Clock className="w-3 h-3" />
-                                  {expInfo.expired ? '⚠ Food safety window expired' : `Safe for: ${expInfo.text}`}
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  {expInfo.expired
+                                    ? (task.status === "picked_up"
+                                        ? '⚠ Food expired in transit — Do not deliver. Record safe disposal.'
+                                        : '⚠ Food expired — Pickup blocked. Report & close safely.')
+                                    : `Safe for: ${expInfo.text}`}
                                 </div>
                               );
                             })()}
 
                             {/* Action buttons */}
-                            <div className="flex items-center gap-2">
+                            <div className="space-y-2">
                               {task.status === "pending_acceptance" && (
                                 <div className="flex gap-2 w-full">
                                   <Button
@@ -1155,14 +1250,25 @@ export default function Volunteer() {
                                   >
                                     <Navigation className="w-3.5 h-3.5" /> Navigate
                                   </Button>
-                                  <Button
-                                    size="sm"
-                                    onClick={e => { e.stopPropagation(); handleOpenPickupQR(task); }}
-                                    className="h-8 px-4 text-xs font-bold bg-amber-500 text-black hover:bg-amber-400 w-full"
-                                    disabled={isWorking || isOffline}
-                                  >
-                                    {isWorking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "📱 Scan Pickup QR"}
-                                  </Button>
+                                  {isFoodExpired(task) ? (
+                                    <Button
+                                      size="sm"
+                                      onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, "food_expired_before_pickup"); }}
+                                      className="h-8 px-4 text-xs font-bold bg-red-500 text-white hover:bg-red-600 w-full"
+                                      disabled={isWorking || isOffline}
+                                    >
+                                      Expired — Dispose & Close
+                                    </Button>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      onClick={e => { e.stopPropagation(); handleOpenPickupQR(task); }}
+                                      className="h-8 px-4 text-xs font-bold bg-amber-500 text-black hover:bg-amber-400 w-full"
+                                      disabled={isWorking || isOffline}
+                                    >
+                                      {isWorking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "📱 Scan Pickup QR"}
+                                    </Button>
+                                  )}
                                 </div>
                               )}
                               {task.status === "picked_up" && (
@@ -1177,28 +1283,61 @@ export default function Volunteer() {
                                   >
                                     <Navigation className="w-3.5 h-3.5" /> Navigate
                                   </Button>
-                                  <Button
-                                    size="sm"
-                                    onClick={e => { e.stopPropagation(); handleOpenDeliveryQR(task); }}
-                                    className="h-8 text-xs font-bold bg-emerald-500 text-black hover:bg-emerald-400 w-full flex gap-1.5"
-                                    disabled={isWorking || isOffline}
-                                  >
-                                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" /> 📱 Scan Delivery QR
-                                  </Button>
+                                  {isFoodExpired(task) ? (
+                                    <Button
+                                      size="sm"
+                                      onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, "food_expired_in_transit"); }}
+                                      className="h-8 text-xs font-bold bg-red-500 text-white hover:bg-red-600 w-full flex gap-1.5"
+                                      disabled={isWorking || isOffline}
+                                    >
+                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Report Expired & Dispose
+                                    </Button>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      onClick={e => { e.stopPropagation(); handleOpenDeliveryQR(task); }}
+                                      className="h-8 text-xs font-bold bg-emerald-500 text-black hover:bg-emerald-400 w-full flex gap-1.5"
+                                      disabled={isWorking || isOffline}
+                                    >
+                                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" /> 📱 Scan Delivery QR
+                                    </Button>
+                                  )}
                                 </div>
                               )}
 
-                              {/* Abort button for assigned/picked_up tasks */}
-                              {(task.status === "assigned" || task.status === "picked_up") && (
-                                <div className="mt-2 flex w-full">
+                              {/* Pre-pickup Abort OR Unsafe/Spoiled Handoff actions */}
+                              {task.status === "assigned" && (
+                                <div className="grid grid-cols-2 gap-2 w-full">
                                   <Button
                                     variant="ghost"
                                     size="sm"
                                     onClick={e => { e.stopPropagation(); setAbortModal({ open: true, taskId: task.id }); setAbortReason(''); }}
-                                    className="w-full h-7 text-[10px] uppercase tracking-wider text-red-500 hover:text-red-400 hover:bg-red-500/10"
+                                    className="h-7 text-[10px] uppercase tracking-wider text-red-500 hover:text-red-400 hover:bg-red-500/10"
                                     disabled={isWorking || isOffline}
                                   >
                                     Abort Task
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, "food_spoiled_or_damaged"); }}
+                                    className="h-7 text-[10px] uppercase tracking-wider text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
+                                    disabled={isWorking || isOffline}
+                                  >
+                                    Report Unsafe Food
+                                  </Button>
+                                </div>
+                              )}
+                              {task.status === "picked_up" && !isFoodExpired(task) && (
+                                <div className="flex w-full">
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={e => { e.stopPropagation(); openUnsafeModalForTask(task, "food_expired_in_transit"); }}
+                                    className="w-full h-7 text-[10px] uppercase tracking-wider text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
+                                    disabled={isWorking || isOffline}
+                                  >
+                                    Report Expired / Unsafe Food
                                   </Button>
                                 </div>
                               )}
@@ -1565,6 +1704,20 @@ export default function Volunteer() {
         scanType={qrScan.type}
         volunteerId={user?.id ?? ''}
         onVerified={handleQRVerified}
+        onPickupExpired={() => { void fetchTasks(); }}
+        onUnsafeHandoff={(info) => {
+          const targetId = info.taskId || qrScan.taskId;
+          const matchingTask = myTasks.find(t => t.id === targetId);
+          setUnsafeReason("food_expired_in_transit");
+          setUnsafeNotes("");
+          setDisposalConfirmed(false);
+          setUnsafeModal({
+            open: true,
+            taskId: targetId,
+            taskName: matchingTask?.name || "Food Delivery",
+          });
+          void fetchTasks();
+        }}
       />
 
       {/* Abort Confirmation Dialog */}
@@ -1599,6 +1752,89 @@ export default function Volunteer() {
               disabled={isAborting || !abortReason.trim()}
             >
               {isAborting ? <Loader2 className="w-4 h-4 animate-spin" /> : "Confirm Abort"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Report Expired / Unsafe Food Handoff Dialog */}
+      <Dialog
+        open={unsafeModal.open}
+        onOpenChange={open => !open && !isReportingUnsafe && setUnsafeModal({ open: false, taskId: '', taskName: '' })}
+      >
+        <DialogContent className="sm:max-w-md bg-[#171a1a] text-white border border-amber-500/30 rounded-2xl shadow-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-bold flex items-center gap-2 text-amber-400">
+              <AlertTriangle className="w-5 h-5 text-amber-400" /> Food Safety Hold & Disposal
+            </DialogTitle>
+            <DialogDescription className="text-white/60 text-sm">
+              Close <span className="text-white font-medium">{unsafeModal.taskName || "this task"}</span> safely without handing off expired or unsafe food. The listing will be marked expired and will not be re-dispatched.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="py-3 space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="unsafe-reason" className="text-xs font-semibold text-white/80 block">
+                Safety Issue Reason
+              </label>
+              <select
+                id="unsafe-reason"
+                value={unsafeReason}
+                onChange={(e) => setUnsafeReason(e.target.value)}
+                disabled={isReportingUnsafe}
+                className="w-full h-10 bg-[#0a0c0c] border border-white/15 rounded-xl px-3 text-sm text-white focus:outline-none focus:border-amber-500/60"
+              >
+                <option value="food_expired_in_transit">Food expired during transit</option>
+                <option value="food_expired_before_pickup">Food expired before pickup</option>
+                <option value="food_spoiled_or_damaged">Visible spoilage, odor, or contamination</option>
+                <option value="temperature_compromised">Temperature / storage compromised</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="unsafe-notes" className="text-xs font-semibold text-white/80 block">
+                Incident Notes (optional)
+              </label>
+              <textarea
+                id="unsafe-notes"
+                rows={3}
+                value={unsafeNotes}
+                onChange={(e) => setUnsafeNotes(e.target.value)}
+                disabled={isReportingUnsafe}
+                placeholder="E.g., Traffic delayed arrival past expiry time; packaging unsealed..."
+                className="w-full bg-[#0a0c0c] border border-white/15 rounded-xl p-3 text-sm text-white placeholder-white/25 focus:outline-none focus:border-amber-500/60 resize-none"
+              />
+            </div>
+
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 cursor-pointer text-xs text-amber-200 leading-relaxed">
+              <input
+                type="checkbox"
+                checked={disposalConfirmed}
+                onChange={(e) => setDisposalConfirmed(e.target.checked)}
+                disabled={isReportingUnsafe}
+                className="mt-0.5 rounded border-amber-400"
+              />
+              <span>
+                I confirm this food will <strong>not</strong> be handed off or distributed to any recipient and will be safely disposed of.
+              </span>
+            </label>
+          </div>
+
+          <div className="flex gap-3 justify-end">
+            <Button
+              variant="outline"
+              className="border-white/10 text-white/60 hover:bg-white/5"
+              onClick={() => setUnsafeModal({ open: false, taskId: '', taskName: '' })}
+              disabled={isReportingUnsafe}
+            >
+              Cancel
+            </Button>
+            <Button
+              className="bg-red-500 hover:bg-red-600 text-white font-bold"
+              onClick={handleReportUnsafeHandoff}
+              disabled={isReportingUnsafe || !disposalConfirmed}
+            >
+              {isReportingUnsafe ? <Loader2 className="w-4 h-4 animate-spin" /> : "Confirm Unsafe Disposal"}
             </Button>
           </div>
         </DialogContent>
